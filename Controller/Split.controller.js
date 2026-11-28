@@ -1,6 +1,107 @@
 const db = require('../db');
 
-// Get all split bills with their participants
+// Automatically offset mutual debts between user and a friend (Google Pay Net Offset Engine)
+async function autoOffsetFriendDebts(client, userId, friendName) {
+  if (!friendName || !friendName.trim()) return;
+  const cleanFriend = friendName.trim();
+
+  try {
+    // 1. Unpaid shares the friend owes user (user was payer)
+    const owesUserRes = await client.query(
+      `SELECT p.id, p.share_amount, p.amount_paid, p.split_bill_id, sb.title
+       FROM public.split_bill_participants p
+       JOIN public.split_bills sb ON p.split_bill_id = sb.id
+       WHERE sb.user_id = $1 
+         AND LOWER(TRIM(p.participant_name)) = LOWER($2)
+         AND p.is_paid = FALSE
+         AND (sb.payer_type = 'user' OR sb.payer_type IS NULL)
+       ORDER BY p.id ASC`,
+      [userId, cleanFriend]
+    );
+
+    // 2. Unpaid shares user owes this friend (friend was payer)
+    const userOwesRes = await client.query(
+      `SELECT sb.id, sb.my_share, sb.title
+       FROM public.split_bills sb
+       WHERE sb.user_id = $1
+         AND LOWER(TRIM(sb.paid_by_name)) = LOWER($2)
+         AND sb.payer_type = 'friend'
+         AND sb.is_my_share_paid = FALSE
+       ORDER BY sb.id ASC`,
+      [userId, cleanFriend]
+    );
+
+    if (owesUserRes.rows.length === 0 || userOwesRes.rows.length === 0) {
+      return;
+    }
+
+    let friendDebtRows = owesUserRes.rows.map((r) => ({
+      ...r,
+      remaining: Math.max(0, parseFloat(r.share_amount) - parseFloat(r.amount_paid || 0)),
+    }));
+
+    let userDebtRows = userOwesRes.rows.map((r) => ({
+      ...r,
+      remaining: parseFloat(r.my_share || 0),
+    }));
+
+    let fIdx = 0;
+    let uIdx = 0;
+
+    while (fIdx < friendDebtRows.length && uIdx < userDebtRows.length) {
+      const fDebt = friendDebtRows[fIdx];
+      const uDebt = userDebtRows[uIdx];
+
+      const offsetAmount = Math.min(fDebt.remaining, uDebt.remaining);
+
+      if (offsetAmount > 0.009) {
+        // Offset friend's debt to user
+        fDebt.remaining -= offsetAmount;
+        const newAmountPaid = parseFloat(fDebt.amount_paid || 0) + offsetAmount;
+        const isPaid = fDebt.remaining <= 0.01;
+
+        await client.query(
+          `UPDATE public.split_bill_participants
+           SET amount_paid = $1, is_paid = $2, paid_date = CURRENT_DATE, notes = COALESCE(notes, '') || ' [Auto-offset ₹' || $3 || ' against ' || $4 || ']', updated_at = CURRENT_TIMESTAMP
+           WHERE id = $5`,
+          [newAmountPaid, isPaid, offsetAmount.toFixed(2), uDebt.title, fDebt.id]
+        );
+
+        // Offset user's debt to friend
+        uDebt.remaining -= offsetAmount;
+        const isUserPaid = uDebt.remaining <= 0.01;
+
+        if (isUserPaid) {
+          await client.query(
+            `UPDATE public.split_bills
+             SET is_my_share_paid = TRUE, my_share_paid_date = CURRENT_DATE, notes = COALESCE(notes, '') || ' [Auto-offset ₹' || $1 || ' against ' || $2 || ']', updated_at = CURRENT_TIMESTAMP
+             WHERE id = $3`,
+            [offsetAmount.toFixed(2), fDebt.title, uDebt.id]
+          );
+        }
+      }
+
+      if (fDebt.remaining <= 0.01) fIdx++;
+      if (uDebt.remaining <= 0.01) uIdx++;
+    }
+
+    // Update statuses for settled bills
+    await client.query(`
+      UPDATE public.split_bills sb
+      SET status = 'settled', updated_at = CURRENT_TIMESTAMP
+      WHERE sb.user_id = $1 AND sb.status = 'active'
+        AND (sb.is_my_share_paid = TRUE OR sb.payer_type = 'user')
+        AND NOT EXISTS (
+          SELECT 1 FROM public.split_bill_participants p
+          WHERE p.split_bill_id = sb.id AND p.is_paid = FALSE
+        )
+    `, [userId]);
+  } catch (err) {
+    console.warn('Auto-offset warning:', err.message);
+  }
+}
+
+// Get all split bills with enriched GPay-style net balances and participants (strictly read-only)
 exports.getSplitBills = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.query.user_id;
 
@@ -8,11 +109,17 @@ exports.getSplitBills = async (req, res) => {
     return res.status(400).json({ success: false, error: 'User ID is required' });
   }
 
+  const client = await db.pool.connect();
   try {
-    const billsRes = await db.query(
-      `SELECT sb.*, a.account_name, a.currency
+    // 1. Fetch enriched bills (Read-Only without mutating database)
+    const billsRes = await client.query(
+      `SELECT sb.*, 
+              a.account_name, 
+              a.currency,
+              ma.account_name AS my_share_account_name
        FROM public.split_bills sb
        LEFT JOIN public.accounts a ON sb.account_id = a.id
+       LEFT JOIN public.accounts ma ON sb.my_share_account_id = ma.id
        WHERE sb.user_id = $1
        ORDER BY sb.bill_date DESC, sb.id DESC`,
       [userId]
@@ -20,11 +127,24 @@ exports.getSplitBills = async (req, res) => {
 
     const bills = billsRes.rows;
     if (bills.length === 0) {
-      return res.status(200).json({ success: true, summary: { totalBilled: 0, totalOwedToMe: 0, totalRecovered: 0 }, splitBills: [] });
+      return res.status(200).json({
+        success: true,
+        summary: {
+          totalBilled: 0,
+          totalPaidByMe: 0,
+          totalOwedToMe: 0,
+          totalIOwe: 0,
+          netGroupBalance: 0,
+          totalRecovered: 0,
+          activeBillsCount: 0,
+          friendBalances: [],
+        },
+        splitBills: [],
+      });
     }
 
     const billIds = bills.map((b) => b.id);
-    const partsRes = await db.query(
+    const partsRes = await client.query(
       `SELECT * FROM public.split_bill_participants WHERE split_bill_id = ANY($1::int[]) ORDER BY id ASC`,
       [billIds]
     );
@@ -36,21 +156,90 @@ exports.getSplitBills = async (req, res) => {
     });
 
     let totalBilled = 0;
+    let totalPaidByMe = 0;
     let totalOwedToMe = 0;
+    let totalIOwe = 0;
     let totalRecovered = 0;
+
+    // GPay Net Balances by Friend Map
+    const friendMap = {};
+
+    const getFriendRecord = (name) => {
+      if (!name) return null;
+      const cleanName = name.trim();
+      const key = cleanName.toLowerCase();
+      if (!friendMap[key]) {
+        friendMap[key] = {
+          friendName: cleanName,
+          theyOweYou: 0,
+          youOweThem: 0,
+          netBalance: 0,
+          status: 'settled',
+          unpaidCount: 0,
+        };
+      }
+      return friendMap[key];
+    };
 
     const enrichedBills = bills.map((b) => {
       const parts = participantsByBill[b.id] || [];
-      const othersTotalShare = parts.reduce((sum, p) => sum + parseFloat(p.share_amount || 0), 0);
-      const othersPaidShare = parts.reduce((sum, p) => sum + parseFloat(p.amount_paid || 0), 0);
-      const remainingToCollect = Math.max(0, othersTotalShare - othersPaidShare);
+      const isUserPayer = (b.payer_type || 'user') === 'user';
+      const myShare = parseFloat(b.my_share || 0);
+      const totalAmount = parseFloat(b.total_amount || 0);
 
-      totalBilled += parseFloat(b.total_amount || 0);
-      totalOwedToMe += remainingToCollect;
-      totalRecovered += othersPaidShare;
+      totalBilled += totalAmount;
+
+      let othersTotalShare = 0;
+      let othersPaidShare = 0;
+      let remainingToCollect = 0;
+
+      if (isUserPayer) {
+        totalPaidByMe += totalAmount;
+
+        parts.forEach((p) => {
+          const share = parseFloat(p.share_amount || 0);
+          const paid = parseFloat(p.amount_paid || 0);
+          othersTotalShare += share;
+          othersPaidShare += paid;
+
+          const fRec = getFriendRecord(p.participant_name);
+          if (fRec) {
+            if (!p.is_paid) {
+              const unpaid = Math.max(0, share - paid);
+              fRec.theyOweYou += unpaid;
+              fRec.unpaidCount += 1;
+              totalOwedToMe += unpaid;
+            } else {
+              totalRecovered += paid;
+            }
+          }
+        });
+
+        remainingToCollect = Math.max(0, othersTotalShare - othersPaidShare);
+      } else {
+        const payerName = b.paid_by_name || 'Friend';
+        const fRec = getFriendRecord(payerName);
+
+        if (b.is_my_share_paid) {
+          totalPaidByMe += myShare;
+        } else {
+          totalIOwe += myShare;
+          if (fRec) {
+            fRec.youOweThem += myShare;
+            fRec.unpaidCount += 1;
+          }
+        }
+
+        parts.forEach((p) => {
+          othersTotalShare += parseFloat(p.share_amount || 0);
+          othersPaidShare += parseFloat(p.amount_paid || 0);
+        });
+      }
 
       return {
         ...b,
+        payer_type: b.payer_type || 'user',
+        paid_by_name: b.paid_by_name || (isUserPayer ? 'You' : 'Friend'),
         participants: parts,
         othersTotalShare,
         othersPaidShare,
@@ -58,86 +247,273 @@ exports.getSplitBills = async (req, res) => {
       };
     });
 
+    // Compute Net Balances for each friend (GPay style)
+    const friendBalances = Object.values(friendMap).map((f) => {
+      const net = Math.round((f.theyOweYou - f.youOweThem) * 100) / 100;
+      let status = 'settled';
+      if (net > 0) status = 'owes_you';
+      else if (net < 0) status = 'you_owe';
+
+      return {
+        ...f,
+        netBalance: net,
+        status,
+      };
+    }).sort((a, b) => Math.abs(b.netBalance) - Math.abs(a.netBalance));
+
+    const netGroupBalance = Math.round((totalOwedToMe - totalIOwe) * 100) / 100;
+
     res.status(200).json({
       success: true,
       summary: {
         totalBilled,
+        totalPaidByMe,
         totalOwedToMe,
+        totalIOwe,
+        netGroupBalance,
         totalRecovered,
         activeBillsCount: enrichedBills.filter((b) => b.status !== 'settled').length,
+        friendBalances,
       },
       splitBills: enrichedBills,
     });
   } catch (error) {
     console.error('Get split bills error:', error);
     res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
   }
 };
 
-// Create a split bill
+// Create a split bill with Automatic Netting Off
 exports.createSplitBill = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
-  const { account_id, title, total_amount, my_share, split_method = 'equal', bill_date, notes, participants } = req.body;
+  let {
+    account_id,
+    title,
+    total_amount,
+    my_share,
+    payer_type = 'user',
+    paid_by_name = 'You',
+    split_method = 'equal',
+    bill_date,
+    notes,
+    participants,
+  } = req.body;
 
-  if (!userId || !account_id || !title || !total_amount || !participants || !Array.isArray(participants) || participants.length === 0) {
-    return res.status(400).json({ success: false, error: 'User ID, Account, Title, Total, and at least 1 participant are required' });
+  const isUserPayer = payer_type === 'user';
+  if (!userId || !title || !total_amount) {
+    return res.status(400).json({ success: false, error: 'User ID, Title, and Total amount are required' });
+  }
+
+  if (isUserPayer && (!participants || !Array.isArray(participants) || participants.length === 0)) {
+    return res.status(400).json({ success: false, error: 'At least 1 participant is required when you pay the bill' });
   }
 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
 
+    // If account_id is missing, default to user's primary or first bank account
+    if (!account_id) {
+      const accRes = await client.query('SELECT id FROM public.accounts WHERE user_id = $1 ORDER BY is_primary DESC, id ASC LIMIT 1', [userId]);
+      if (accRes.rows.length > 0) {
+        account_id = accRes.rows[0].id;
+      }
+    }
+
     const numTotal = parseFloat(total_amount);
     const numMyShare = parseFloat(my_share) || 0;
+    const cleanPaidBy = isUserPayer ? 'You' : (paid_by_name?.trim() || 'Friend');
+    const isMySharePaid = isUserPayer ? true : false;
 
     // 1. Create split bill header
     const billRes = await client.query(
-      `INSERT INTO public.split_bills (user_id, account_id, title, total_amount, my_share, split_method, status, bill_date, notes)
-       VALUES ($1, $2, $3, $4, $5, $6, 'active', COALESCE($7, CURRENT_DATE), $8)
+      `INSERT INTO public.split_bills (
+        user_id, account_id, title, total_amount, my_share, 
+        payer_type, paid_by_name, is_my_share_paid, split_method, status, bill_date, notes
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', COALESCE($10, CURRENT_DATE), $11)
        RETURNING *`,
-      [userId, account_id, title.trim(), numTotal, numMyShare, split_method, bill_date || null, notes || null]
+      [
+        userId,
+        account_id || null,
+        title.trim(),
+        numTotal,
+        numMyShare,
+        payer_type,
+        cleanPaidBy,
+        isMySharePaid,
+        split_method,
+        bill_date || null,
+        notes || null,
+      ]
     );
 
     const newBill = billRes.rows[0];
 
-    // 2. Insert participants
-    for (const p of participants) {
-      if (p.name && parseFloat(p.share) > 0) {
-        const shareAmount = parseFloat(p.share);
+    // 2. Insert participants (if any)
+    if (participants && Array.isArray(participants)) {
+      for (const p of participants) {
+        if (p.name && parseFloat(p.share) > 0) {
+          const shareAmount = parseFloat(p.share);
+          await client.query(
+            `INSERT INTO public.split_bill_participants (split_bill_id, participant_name, participant_contact, share_amount, amount_paid, is_paid, notes)
+             VALUES ($1, $2, $3, $4, 0.00, FALSE, $5)`,
+            [newBill.id, p.name.trim(), p.contact || null, shareAmount, p.notes || null]
+          );
+
+          if (isUserPayer) {
+            await client.query(
+              `INSERT INTO public.reminders_notifications (user_id, title, message, type, reference_type, reference_id, reminder_date)
+               VALUES ($1, $2, $3, 'split_reminder', 'split_bill', $4, CURRENT_TIMESTAMP + INTERVAL '3 days')`,
+              [
+                userId,
+                `Split Due: ${p.name}`,
+                `${p.name} owes ₹${shareAmount.toLocaleString('en-IN')} for "${title}".`,
+                newBill.id,
+              ]
+            );
+          }
+        }
+      }
+    }
+
+    // 3. Ledger Updates & Google Pay Style Netting Check
+    if (isUserPayer) {
+      // User paid the full bill upfront -> debit user's bank account
+      if (account_id) {
         await client.query(
-          `INSERT INTO public.split_bill_participants (split_bill_id, participant_name, participant_contact, share_amount, amount_paid, is_paid, notes)
-           VALUES ($1, $2, $3, $4, 0.00, FALSE, $5)`,
-          [newBill.id, p.name.trim(), p.contact || null, shareAmount, p.notes || null]
+          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [numTotal, account_id, userId]
         );
 
-        // Add reminder notification for participant's share
         await client.query(
-          `INSERT INTO public.reminders_notifications (user_id, title, message, type, reference_type, reference_id, reminder_date)
-           VALUES ($1, $2, $3, 'split_reminder', 'split_bill', $4, CURRENT_TIMESTAMP + INTERVAL '3 days')`,
-          [
-            userId,
-            `Split Due: ${p.name}`,
-            `${p.name} owes ₹${shareAmount.toLocaleString('en-IN')} for "${title}".`,
-            newBill.id,
-          ]
+          `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+           VALUES ($1, $2, 'expense', $3, COALESCE($4, CURRENT_DATE), $5, $6, 'Split Bill, Party')`,
+          [userId, account_id, numTotal, bill_date || null, `Party Bill: ${title}`, notes || `Paid full bill of ₹${numTotal}`]
+        );
+      }
+      // Note: On "I Paid" bills, participants start as unpaid (is_paid = FALSE) so user can collect from them.
+      // We do NOT auto-offset them here, preserving open checkboxes for collection.
+    } else {
+      // Friend paid the bill upfront!
+      // Check who owes more money between user and this friend
+      const owesUserRes = await client.query(
+        `SELECT p.id, p.share_amount, p.amount_paid, p.split_bill_id, sb.title
+         FROM public.split_bill_participants p
+         JOIN public.split_bills sb ON p.split_bill_id = sb.id
+         WHERE sb.user_id = $1 
+           AND LOWER(TRIM(p.participant_name)) = LOWER($2)
+           AND p.is_paid = FALSE
+           AND (sb.payer_type = 'user' OR sb.payer_type IS NULL)
+         ORDER BY p.id ASC`,
+        [userId, cleanPaidBy]
+      );
+
+      let totalFriendOwesUser = 0;
+      const unpaidFriendShares = owesUserRes.rows.map((r) => {
+        const rem = Math.max(0, parseFloat(r.share_amount) - parseFloat(r.amount_paid || 0));
+        totalFriendOwesUser += rem;
+        return { ...r, remaining: rem };
+      });
+
+      if (totalFriendOwesUser >= numMyShare && numMyShare > 0) {
+        // Friend owes user MORE (or equal) than user's share!
+        // Settle user's share immediately without any bank account debit
+        const settledNote = ` [Settled: ₹${numMyShare.toFixed(2)} netted against ${cleanPaidBy}'s debt to you]`;
+        await client.query(
+          `UPDATE public.split_bills
+           SET is_my_share_paid = TRUE,
+               my_share_paid_date = CURRENT_DATE,
+               notes = COALESCE(notes, '') || $1
+           WHERE id = $2`,
+          [settledNote, newBill.id]
+        );
+
+        // Deduct user's share from friend's unpaid shares to user
+        let needed = numMyShare;
+        for (const share of unpaidFriendShares) {
+          if (needed <= 0.009) break;
+          const deduct = Math.min(share.remaining, needed);
+          needed -= deduct;
+          const newPaid = parseFloat(share.amount_paid || 0) + deduct;
+          const isPaid = (share.remaining - deduct) <= 0.01;
+          const partNote = ` [Netted ₹${deduct.toFixed(2)} against ${title}]`;
+
+          await client.query(
+            `UPDATE public.split_bill_participants
+             SET amount_paid = $1, is_paid = $2, paid_date = CURRENT_DATE,
+                 notes = COALESCE(notes, '') || $3,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $4`,
+            [newPaid, isPaid, partNote, share.id]
+          );
+
+          // Check if previous split bill is now settled
+          const unp = await client.query(
+            `SELECT COUNT(*) FROM public.split_bill_participants WHERE split_bill_id = $1 AND is_paid = FALSE`,
+            [share.split_bill_id]
+          );
+          if (parseInt(unp.rows[0].count, 10) === 0) {
+            await client.query(
+              `UPDATE public.split_bills SET status = 'settled', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+              [share.split_bill_id]
+            );
+          }
+        }
+
+        // Check if this new bill has no other unpaid participants
+        const unpaidsOnNewBill = await client.query(
+          `SELECT COUNT(*) FROM public.split_bill_participants WHERE split_bill_id = $1 AND is_paid = FALSE`,
+          [newBill.id]
+        );
+        if (parseInt(unpaidsOnNewBill.rows[0].count, 10) === 0) {
+          await client.query(
+            `UPDATE public.split_bills SET status = 'settled', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [newBill.id]
+          );
+        }
+      } else if (totalFriendOwesUser > 0 && totalFriendOwesUser < numMyShare) {
+        // Friend owes user some money, but user owes more on this bill
+        // Offset entire friend debt against user's share
+        for (const share of unpaidFriendShares) {
+          const deduct = share.remaining;
+          const partNote = ` [Netted ₹${deduct.toFixed(2)} against ${title}]`;
+          await client.query(
+            `UPDATE public.split_bill_participants
+             SET amount_paid = share_amount, is_paid = TRUE, paid_date = CURRENT_DATE,
+                 notes = COALESCE(notes, '') || $1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2`,
+            [partNote, share.id]
+          );
+
+          const unp = await client.query(
+            `SELECT COUNT(*) FROM public.split_bill_participants WHERE split_bill_id = $1 AND is_paid = FALSE`,
+            [share.split_bill_id]
+          );
+          if (parseInt(unp.rows[0].count, 10) === 0) {
+            await client.query(
+              `UPDATE public.split_bills SET status = 'settled', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+              [share.split_bill_id]
+            );
+          }
+        }
+
+        const remainingToPay = numMyShare - totalFriendOwesUser;
+        const partialNote = ` [Netted ₹${totalFriendOwesUser.toFixed(2)} against ${cleanPaidBy}'s previous debt. Remaining share to pay: ₹${remainingToPay.toFixed(2)}]`;
+        await client.query(
+          `UPDATE public.split_bills
+           SET notes = COALESCE(notes, '') || $1
+           WHERE id = $2`,
+          [partialNote, newBill.id]
         );
       }
     }
 
-    // 3. Debit user's account for total paid and record expense
-    await client.query(
-      `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [numTotal, account_id, userId]
-    );
-
-    await client.query(
-      `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-       VALUES ($1, $2, 'expense', $3, COALESCE($4, CURRENT_DATE), $5, $6, 'Split Bill, Party')`,
-      [userId, account_id, numTotal, bill_date || null, `Party Bill: ${title}`, notes || `Paid full bill of ₹${numTotal}`]
-    );
-
     await client.query('COMMIT');
-    res.status(201).json({ success: true, message: 'Split bill created successfully!', splitBill: newBill });
+    res.status(201).json({ success: true, message: 'Split bill created with automatic net offset!', splitBill: newBill });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Create split bill error:', error);
@@ -147,7 +523,7 @@ exports.createSplitBill = async (req, res) => {
   }
 };
 
-// Settle / Toggle Participant payment with strict deduplication guard
+// Settle / Toggle Participant payment (When a friend pays user for their share)
 exports.updateParticipantPayment = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const { participant_id, is_paid, receiving_account_id, notes } = req.body;
@@ -160,12 +536,10 @@ exports.updateParticipantPayment = async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Fetch participant & verify ownership via split_bill with FOR UPDATE lock
     const pRes = await client.query(
-      `SELECT p.*, sb.user_id, sb.title, sb.id as bill_id, a.id as default_account_id
+      `SELECT p.*, sb.user_id, sb.title, sb.id as bill_id, sb.account_id as default_account_id
        FROM public.split_bill_participants p
        JOIN public.split_bills sb ON p.split_bill_id = sb.id
-       JOIN public.accounts a ON sb.account_id = a.id
        WHERE p.id = $1 AND sb.user_id = $2
        FOR UPDATE`,
       [participant_id, userId]
@@ -177,23 +551,22 @@ exports.updateParticipantPayment = async (req, res) => {
 
     const p = pRes.rows[0];
     const targetAccountId = receiving_account_id || p.default_account_id;
-    const share = parseFloat(p.share_amount);
+    const share = parseFloat(p.share_amount || 0);
+    const amountAlreadyPaid = parseFloat(p.amount_paid || 0);
+    const remainingToCollect = Math.max(0, share - amountAlreadyPaid);
 
     if (is_paid) {
-      // PREVENT DUPLICATE ENTRIES: If already paid, do NOT insert again!
       if (p.is_paid) {
         await client.query('ROLLBACK');
         return res.status(200).json({ success: true, message: 'Payment already marked as received' });
       }
 
-      // Check if an income transaction for this participant already exists
       const existTx = await client.query(
         `SELECT id FROM public.transactions WHERE user_id = $1 AND tags LIKE $2 LIMIT 1`,
         [userId, `%PartId:${participant_id}%`]
       );
 
       if (existTx.rows.length > 0) {
-        // Transaction already exists! Just ensure participant is marked paid
         await client.query(
           `UPDATE public.split_bill_participants
            SET is_paid = TRUE, amount_paid = share_amount, paid_date = CURRENT_DATE, updated_at = CURRENT_TIMESTAMP
@@ -212,27 +585,27 @@ exports.updateParticipantPayment = async (req, res) => {
         [participant_id]
       );
 
-      // 2. Credit receiving wallet
-      await client.query(
-        `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-        [share, targetAccountId, userId]
-      );
+      // 2. Credit receiving wallet ONLY the remaining cash amount the friend owes (not double crediting any netted portion)
+      if (targetAccountId && remainingToCollect > 0.009) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [remainingToCollect, targetAccountId, userId]
+        );
 
-      // 3. Record EXACTLY ONE income transaction
-      await client.query(
-        `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-         VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, $6)`,
-        [
-          userId,
-          targetAccountId,
-          share,
-          `Split Received: ${p.participant_name}`,
-          notes || `Reimbursement for ${p.title}`,
-          `Split Reimbursement, PartId:${participant_id}`,
-        ]
-      );
+        await client.query(
+          `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+           VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, $6)`,
+          [
+            userId,
+            targetAccountId,
+            remainingToCollect,
+            `Split Received: ${p.participant_name}`,
+            notes || `Reimbursement for ${p.title} (Remaining ₹${remainingToCollect.toFixed(2)})`,
+            `Split Reimbursement, PartId:${participant_id}`,
+          ]
+        );
+      }
     } else {
-      // PREVENT DUPLICATE REVERSALS: If already unpaid, do NOT deduct again!
       if (!p.is_paid) {
         await client.query('ROLLBACK');
         return res.status(200).json({ success: true, message: 'Payment already marked as unpaid' });
@@ -246,22 +619,23 @@ exports.updateParticipantPayment = async (req, res) => {
         [participant_id]
       );
 
-      // 2. Deduct from wallet
-      await client.query(
-        `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-        [share, targetAccountId, userId]
-      );
+      // 2. Deduct from wallet what was previously credited
+      if (targetAccountId && remainingToCollect > 0.009) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [remainingToCollect, targetAccountId, userId]
+        );
 
-      // 3. Delete the reimbursement transaction entry so it does not stay in ledger
-      await client.query(
-        `DELETE FROM public.transactions
-         WHERE user_id = $1 AND (tags LIKE $2 OR (title = $3 AND type = 'income'))
-         AND id = (SELECT id FROM public.transactions WHERE user_id = $1 AND (tags LIKE $2 OR title = $3) ORDER BY id DESC LIMIT 1)`,
-        [userId, `%PartId:${participant_id}%`, `Split Received: ${p.participant_name}`]
-      );
+        await client.query(
+          `DELETE FROM public.transactions
+           WHERE user_id = $1 AND (tags LIKE $2 OR (title = $3 AND type = 'income'))
+           AND id = (SELECT id FROM public.transactions WHERE user_id = $1 AND (tags LIKE $2 OR title = $3) ORDER BY id DESC LIMIT 1)`,
+          [userId, `%PartId:${participant_id}%`, `Split Received: ${p.participant_name}`]
+        );
+      }
     }
 
-    // Check if entire bill is now settled
+    // Check if entire bill is settled
     const unpaids = await client.query(
       `SELECT COUNT(*) FROM public.split_bill_participants WHERE split_bill_id = $1 AND is_paid = FALSE`,
       [p.bill_id]
@@ -278,6 +652,234 @@ exports.updateParticipantPayment = async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Update participant error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Pay My Share (When a friend paid for a bill and user repays their share)
+exports.payMyShare = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+  const { bill_id, paying_account_id, is_paid = true, notes } = req.body;
+
+  if (!bill_id) {
+    return res.status(400).json({ success: false, error: 'Bill ID is required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const billRes = await client.query(
+      `SELECT * FROM public.split_bills WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [bill_id, userId]
+    );
+
+    if (billRes.rows.length === 0) {
+      throw new Error('Split bill not found');
+    }
+
+    const bill = billRes.rows[0];
+    const myShare = parseFloat(bill.my_share || 0);
+    const targetAccountId = paying_account_id || bill.my_share_account_id || bill.account_id;
+
+    if (is_paid) {
+      if (bill.is_my_share_paid) {
+        await client.query('ROLLBACK');
+        return res.status(200).json({ success: true, message: 'Your share is already marked as paid' });
+      }
+
+      await client.query(
+        `UPDATE public.split_bills
+         SET is_my_share_paid = TRUE,
+             my_share_paid_date = CURRENT_DATE,
+             my_share_account_id = $1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [targetAccountId, bill_id]
+      );
+
+      if (targetAccountId && myShare > 0) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [myShare, targetAccountId, userId]
+        );
+
+        await client.query(
+          `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+           VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, $6)`,
+          [
+            userId,
+            targetAccountId,
+            myShare,
+            `Split Paid to ${bill.paid_by_name || 'Friend'}`,
+            notes || `My share for ${bill.title}`,
+            `Split Repayment, BillId:${bill_id}`,
+          ]
+        );
+      }
+    } else {
+      if (!bill.is_my_share_paid) {
+        await client.query('ROLLBACK');
+        return res.status(200).json({ success: true, message: 'Your share is already pending' });
+      }
+
+      await client.query(
+        `UPDATE public.split_bills
+         SET is_my_share_paid = FALSE,
+             my_share_paid_date = NULL,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [bill_id]
+      );
+
+      if (targetAccountId && myShare > 0) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [myShare, targetAccountId, userId]
+        );
+
+        await client.query(
+          `DELETE FROM public.transactions
+           WHERE user_id = $1 AND (tags LIKE $2 OR title = $3)
+           AND id = (SELECT id FROM public.transactions WHERE user_id = $1 AND (tags LIKE $2 OR title = $3) ORDER BY id DESC LIMIT 1)`,
+          [userId, `%BillId:${bill_id}%`, `Split Paid to ${bill.paid_by_name || 'Friend'}`]
+        );
+      }
+    }
+
+    const unpaids = await client.query(
+      `SELECT COUNT(*) FROM public.split_bill_participants WHERE split_bill_id = $1 AND is_paid = FALSE`,
+      [bill_id]
+    );
+    const areParticipantsSettled = parseInt(unpaids.rows[0].count, 10) === 0;
+    const isBillDone = is_paid && areParticipantsSettled;
+
+    await client.query(
+      `UPDATE public.split_bills SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+      [isBillDone ? 'settled' : 'active', bill_id]
+    );
+
+    await client.query('COMMIT');
+    res.status(200).json({ success: true, message: is_paid ? 'Share paid and recorded in ledger!' : 'Share marked unpaid' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Pay my share error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Settle Up with Friend (GPay 1-click Net Balance Settlement)
+exports.settleFriendBalance = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+  const { friend_name, settlement_type, account_id, amount, notes } = req.body;
+
+  if (!userId || !friend_name || !account_id) {
+    return res.status(400).json({ success: false, error: 'User ID, Friend Name, and Account are required' });
+  }
+
+  const cleanFriend = friend_name.trim();
+  const settleAmount = parseFloat(amount) || 0;
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    if (settlement_type === 'receive') {
+      if (settleAmount > 0) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [settleAmount, account_id, userId]
+        );
+
+        await client.query(
+          `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+           VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, 'Split Net Settlement')`,
+          [
+            userId,
+            account_id,
+            settleAmount,
+            `Net Split Received: ${cleanFriend}`,
+            notes || `GPay Net Settlement with ${cleanFriend}`,
+          ]
+        );
+      }
+
+      await client.query(
+        `UPDATE public.split_bill_participants
+         SET is_paid = TRUE, amount_paid = share_amount, paid_date = CURRENT_DATE, updated_at = CURRENT_TIMESTAMP
+         WHERE id IN (
+           SELECT p.id FROM public.split_bill_participants p
+           JOIN public.split_bills sb ON p.split_bill_id = sb.id
+           WHERE sb.user_id = $1 AND LOWER(TRIM(p.participant_name)) = LOWER($2) AND p.is_paid = FALSE
+         )`,
+        [userId, cleanFriend]
+      );
+
+      await client.query(
+        `UPDATE public.split_bills
+         SET is_my_share_paid = TRUE, my_share_paid_date = CURRENT_DATE, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1 AND LOWER(TRIM(paid_by_name)) = LOWER($2) AND is_my_share_paid = FALSE`,
+        [userId, cleanFriend]
+      );
+    } else {
+      if (settleAmount > 0) {
+        await client.query(
+          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [settleAmount, account_id, userId]
+        );
+
+        await client.query(
+          `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+           VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, 'Split Net Settlement')`,
+          [
+            userId,
+            account_id,
+            settleAmount,
+            `Net Split Paid: ${cleanFriend}`,
+            notes || `GPay Net Settlement with ${cleanFriend}`,
+          ]
+        );
+      }
+
+      await client.query(
+        `UPDATE public.split_bills
+         SET is_my_share_paid = TRUE, my_share_paid_date = CURRENT_DATE, my_share_account_id = $3, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $1 AND LOWER(TRIM(paid_by_name)) = LOWER($2) AND is_my_share_paid = FALSE`,
+        [userId, cleanFriend, account_id]
+      );
+
+      await client.query(
+        `UPDATE public.split_bill_participants
+         SET is_paid = TRUE, amount_paid = share_amount, paid_date = CURRENT_DATE, updated_at = CURRENT_TIMESTAMP
+         WHERE id IN (
+           SELECT p.id FROM public.split_bill_participants p
+           JOIN public.split_bills sb ON p.split_bill_id = sb.id
+           WHERE sb.user_id = $1 AND LOWER(TRIM(p.participant_name)) = LOWER($2) AND p.is_paid = FALSE
+         )`,
+        [userId, cleanFriend]
+      );
+    }
+
+    await client.query(`
+      UPDATE public.split_bills sb
+      SET status = 'settled', updated_at = CURRENT_TIMESTAMP
+      WHERE sb.user_id = $1 AND sb.status = 'active'
+        AND (sb.is_my_share_paid = TRUE OR sb.payer_type = 'user')
+        AND NOT EXISTS (
+          SELECT 1 FROM public.split_bill_participants p
+          WHERE p.split_bill_id = sb.id AND p.is_paid = FALSE
+        )
+    `, [userId]);
+
+    await client.query('COMMIT');
+    res.status(200).json({ success: true, message: `All split balances with ${cleanFriend} successfully settled!` });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Settle friend error:', error);
     res.status(500).json({ success: false, error: error.message });
   } finally {
     client.release();
