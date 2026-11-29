@@ -2,7 +2,7 @@ const crypto = require('crypto');
 
 // Master Encryption Key (32 bytes = 256 bits for AES-256-GCM)
 // If process.env.DB_ENCRYPTION_KEY is provided, use it; otherwise derive a stable key
-const RAW_KEY = process.env.DB_ENCRYPTION_KEY || 'expenses_vault_super_secure_key_2026_gokul_protect';
+const RAW_KEY = process.env.DB_ENCRYPTION_KEY || 'expense_max_aes256_super_secure_vault_key_2026_gokul';
 const MASTER_KEY = crypto.createHash('sha256').update(RAW_KEY).digest();
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // 96-bit recommended for GCM
