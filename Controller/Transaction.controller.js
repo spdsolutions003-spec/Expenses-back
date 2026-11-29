@@ -1,4 +1,22 @@
 const db = require('../db');
+const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
+
+// Safely adjust encrypted account balance atomically
+async function adjustAccountBalance(client, accountId, deltaAmount, userId) {
+  if (!accountId || deltaAmount === 0) return;
+  const accRes = await client.query(
+    `SELECT id, balance FROM public.accounts WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+    [accountId, userId]
+  );
+  if (accRes.rows.length === 0) return;
+  const currentBal = decryptNumber(accRes.rows[0].balance, 0);
+  const newBal = currentBal + deltaAmount;
+  const encNewBal = encryptNumber(newBal);
+  await client.query(
+    `UPDATE public.accounts SET balance = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+    [encNewBal, accountId, userId]
+  );
+}
 
 // Get categories
 exports.getCategories = async (req, res) => {
@@ -31,7 +49,9 @@ exports.getTransactions = async (req, res) => {
 
   try {
     let query = `
-      SELECT t.*,
+      SELECT t.id, t.user_id, t.account_id, t.to_account_id, t.category_id, t.type, t.amount,
+             TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
+             t.title, t.notes, t.tags, t.receipt_url, t.created_at, t.updated_at,
              a.account_name, a.account_type, a.currency,
              to_acc.account_name as to_account_name,
              c.name as category_name, c.icon as category_icon, c.color_hex as category_color
@@ -76,7 +96,8 @@ exports.getTransactions = async (req, res) => {
     params.push(parseInt(limit, 10));
 
     const result = await db.query(query, params);
-    res.status(200).json({ success: true, count: result.rows.length, transactions: result.rows });
+    const decryptedRows = decryptRows(result.rows, ['title', 'notes', 'tags', 'account_name', 'to_account_name', 'amount']);
+    res.status(200).json({ success: true, count: decryptedRows.length, transactions: decryptedRows });
   } catch (error) {
     console.error('Get transactions error:', error);
     res.status(500).json({ success: false, error: error.message });
@@ -86,7 +107,8 @@ exports.getTransactions = async (req, res) => {
 // Add Credit / Income (Salary, freelance, bonus, etc.)
 exports.addIncome = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
-  const { account_id, category_id, amount, transaction_date, title, notes, tags } = req.body;
+  const { account_id, category_id, amount, transaction_date, date, title, notes, tags } = req.body;
+  const effectiveDate = transaction_date || date || null;
 
   if (!userId || !account_id || !amount || !title) {
     return res.status(400).json({ success: false, error: 'User ID, Account, Amount, and Title are required' });
@@ -101,22 +123,25 @@ exports.addIncome = async (req, res) => {
       throw new Error('Amount must be greater than zero');
     }
 
-    // Insert transaction
+    const encTitle = encrypt(title.trim());
+    const encAmount = encryptNumber(numAmount);
+    const encNotes = encrypt(notes || null);
+    const encTags = encrypt(tags || null);
+
+    // Insert transaction with encrypted numbers and text
     const transResult = await client.query(
       `INSERT INTO public.transactions (user_id, account_id, category_id, type, amount, transaction_date, title, notes, tags)
        VALUES ($1, $2, $3, 'income', $4, COALESCE($5, CURRENT_DATE), $6, $7, $8)
        RETURNING *`,
-      [userId, account_id, category_id || null, numAmount, transaction_date || null, title.trim(), notes || null, tags || null]
+      [userId, account_id, category_id || null, encAmount, effectiveDate, encTitle, encNotes, encTags]
     );
 
-    // Update account balance (credit)
-    await client.query(
-      `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [numAmount, account_id, userId]
-    );
+    // Update account balance (credit) using encrypted atomic adjuster
+    await adjustAccountBalance(client, account_id, numAmount, userId);
 
     await client.query('COMMIT');
-    res.status(201).json({ success: true, message: 'Income credited successfully', transaction: transResult.rows[0] });
+    const decryptedTx = decryptRow(transResult.rows[0], ['title', 'notes', 'tags', 'amount']);
+    res.status(201).json({ success: true, message: 'Income credited successfully', transaction: decryptedTx });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Add income error:', error);
@@ -129,7 +154,8 @@ exports.addIncome = async (req, res) => {
 // Add Debit / Expense (Outflow with detailed notes)
 exports.addExpense = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
-  const { account_id, category_id, amount, transaction_date, title, notes, tags } = req.body;
+  const { account_id, category_id, amount, transaction_date, date, title, notes, tags } = req.body;
+  const effectiveDate = transaction_date || date || null;
 
   if (!userId || !account_id || !amount || !title) {
     return res.status(400).json({ success: false, error: 'User ID, Account, Amount, and Title are required' });
@@ -144,22 +170,25 @@ exports.addExpense = async (req, res) => {
       throw new Error('Amount must be greater than zero');
     }
 
-    // Insert debit transaction
+    const encTitle = encrypt(title.trim());
+    const encAmount = encryptNumber(numAmount);
+    const encNotes = encrypt(notes || null);
+    const encTags = encrypt(tags || null);
+
+    // Insert debit transaction with encrypted amount and text
     const transResult = await client.query(
       `INSERT INTO public.transactions (user_id, account_id, category_id, type, amount, transaction_date, title, notes, tags)
        VALUES ($1, $2, $3, 'expense', $4, COALESCE($5, CURRENT_DATE), $6, $7, $8)
        RETURNING *`,
-      [userId, account_id, category_id || null, numAmount, transaction_date || null, title.trim(), notes || null, tags || null]
+      [userId, account_id, category_id || null, encAmount, effectiveDate, encTitle, encNotes, encTags]
     );
 
-    // Update account balance (debit)
-    await client.query(
-      `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [numAmount, account_id, userId]
-    );
+    // Update account balance (debit) atomically
+    await adjustAccountBalance(client, account_id, -numAmount, userId);
 
     await client.query('COMMIT');
-    res.status(201).json({ success: true, message: 'Expense debited successfully', transaction: transResult.rows[0] });
+    const decryptedTx = decryptRow(transResult.rows[0], ['title', 'notes', 'tags', 'amount']);
+    res.status(201).json({ success: true, message: 'Expense debited successfully', transaction: decryptedTx });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Add expense error:', error);
@@ -172,7 +201,8 @@ exports.addExpense = async (req, res) => {
 // Transfer between accounts (e.g. Move money from Main Account to Savings Vault)
 exports.transfer = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
-  const { from_account_id, to_account_id, amount, transaction_date, title, notes } = req.body;
+  const { from_account_id, to_account_id, amount, transaction_date, date, title, notes } = req.body;
+  const effectiveDate = transaction_date || date || null;
 
   if (!userId || !from_account_id || !to_account_id || !amount) {
     return res.status(400).json({ success: false, error: 'User ID, Source Account, Destination Account, and Amount are required' });
@@ -191,28 +221,25 @@ exports.transfer = async (req, res) => {
       throw new Error('Amount must be greater than zero');
     }
 
+    const encTitle = encrypt(title || 'Transfer to Savings Vault');
+    const encAmount = encryptNumber(numAmount);
+    const encNotes = encrypt(notes || 'Safety reserve allocation');
+
     // Insert transfer record
     const transResult = await client.query(
       `INSERT INTO public.transactions (user_id, account_id, to_account_id, type, amount, transaction_date, title, notes)
        VALUES ($1, $2, $3, 'transfer', $4, COALESCE($5, CURRENT_DATE), $6, $7)
        RETURNING *`,
-      [userId, from_account_id, to_account_id, numAmount, transaction_date || null, title || 'Transfer to Savings Vault', notes || 'Safety reserve allocation']
+      [userId, from_account_id, to_account_id, encAmount, effectiveDate, encTitle, encNotes]
     );
 
-    // Debit source account
-    await client.query(
-      `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [numAmount, from_account_id, userId]
-    );
-
-    // Credit destination account
-    await client.query(
-      `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [numAmount, to_account_id, userId]
-    );
+    // Debit source account, credit destination account
+    await adjustAccountBalance(client, from_account_id, -numAmount, userId);
+    await adjustAccountBalance(client, to_account_id, numAmount, userId);
 
     await client.query('COMMIT');
-    res.status(201).json({ success: true, message: 'Transferred successfully', transaction: transResult.rows[0] });
+    const decryptedTx = decryptRow(transResult.rows[0], ['title', 'notes', 'amount']);
+    res.status(201).json({ success: true, message: 'Transferred successfully', transaction: decryptedTx });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Transfer error:', error);
@@ -246,31 +273,19 @@ exports.deleteTransaction = async (req, res) => {
     }
 
     const t = tRes.rows[0];
-    const amount = parseFloat(t.amount);
+    const amount = decryptNumber(t.amount, 0);
 
     if (t.type === 'income') {
-      // Revert income (credit): deduct balance
-      await client.query(
-        `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-        [amount, t.account_id, userId]
-      );
+      // Revert income: deduct balance
+      await adjustAccountBalance(client, t.account_id, -amount, userId);
     } else if (t.type === 'expense') {
-      // Revert expense (debit): refund balance
-      await client.query(
-        `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-        [amount, t.account_id, userId]
-      );
+      // Revert expense: refund balance
+      await adjustAccountBalance(client, t.account_id, amount, userId);
     } else if (t.type === 'transfer') {
       // Revert transfer: refund source, deduct destination
-      await client.query(
-        `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-        [amount, t.account_id, userId]
-      );
+      await adjustAccountBalance(client, t.account_id, amount, userId);
       if (t.to_account_id) {
-        await client.query(
-          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-          [amount, t.to_account_id, userId]
-        );
+        await adjustAccountBalance(client, t.to_account_id, -amount, userId);
       }
     }
 
@@ -341,6 +356,84 @@ exports.cleanupDuplicates = async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Cleanup duplicates error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Update transaction (title, notes, category_id, amount, account_id, transaction_date)
+exports.updateTransaction = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+  const { id } = req.params;
+  const { title, notes, category_id, amount, account_id, transaction_date, tags } = req.body;
+
+  if (!userId || !id) {
+    return res.status(400).json({ success: false, error: 'User ID and Transaction ID are required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const tRes = await client.query(
+      `SELECT * FROM public.transactions WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (tRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'Transaction not found' });
+    }
+
+    const oldT = tRes.rows[0];
+    const oldAmount = decryptNumber(oldT.amount, 0);
+    const newAmount = amount !== undefined && !isNaN(parseFloat(amount)) ? parseFloat(amount) : oldAmount;
+    const newAccountId = account_id !== undefined ? parseInt(account_id, 10) : oldT.account_id;
+    const newCategoryId = category_id !== undefined ? (category_id ? parseInt(category_id, 10) : null) : oldT.category_id;
+    const newTitle = title !== undefined ? encrypt(title.trim()) : oldT.title;
+    const newNotes = notes !== undefined ? encrypt(notes) : oldT.notes;
+    const newTags = tags !== undefined ? encrypt(tags) : oldT.tags;
+    const newAmountEnc = encryptNumber(newAmount);
+    const newDate = transaction_date || oldT.transaction_date;
+
+    // If amount or account changed, adjust bank balances atomically
+    if (newAmount !== oldAmount || newAccountId !== oldT.account_id) {
+      // 1. Revert old balance effect
+      if (oldT.type === 'income') {
+        await adjustAccountBalance(client, oldT.account_id, -oldAmount, userId);
+      } else if (oldT.type === 'expense') {
+        await adjustAccountBalance(client, oldT.account_id, oldAmount, userId);
+      }
+
+      // 2. Apply new balance effect
+      if (oldT.type === 'income') {
+        await adjustAccountBalance(client, newAccountId, newAmount, userId);
+      } else if (oldT.type === 'expense') {
+        await adjustAccountBalance(client, newAccountId, -newAmount, userId);
+      }
+    }
+
+    // 3. Update transaction row
+    const updatedRes = await client.query(
+      `UPDATE public.transactions
+       SET title = $1, notes = $2, category_id = $3, amount = $4, account_id = $5,
+           transaction_date = $6, tags = $7, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $8 AND user_id = $9
+       RETURNING *`,
+      [newTitle, newNotes, newCategoryId, newAmountEnc, newAccountId, newDate, newTags, id, userId]
+    );
+
+    await client.query('COMMIT');
+    const decryptedTx = decryptRow(updatedRes.rows[0], ['title', 'notes', 'tags', 'amount']);
+    res.status(200).json({
+      success: true,
+      message: 'Transaction updated successfully',
+      transaction: decryptedTx,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Update transaction error:', error);
     res.status(500).json({ success: false, error: error.message });
   } finally {
     client.release();

@@ -1,4 +1,6 @@
 const db = require('../db');
+const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
+const { adjustAccountBalance } = require('../utils/accountHelper');
 
 // Automatically offset mutual debts between user and a friend (Google Pay Net Offset Engine)
 async function autoOffsetFriendDebts(client, userId, friendName) {
@@ -184,8 +186,10 @@ exports.getSplitBills = async (req, res) => {
     const enrichedBills = bills.map((b) => {
       const parts = participantsByBill[b.id] || [];
       const isUserPayer = (b.payer_type || 'user') === 'user';
-      const myShare = parseFloat(b.my_share || 0);
-      const totalAmount = parseFloat(b.total_amount || 0);
+      const myShare = decryptNumber(b.my_share, 0);
+      const totalAmount = decryptNumber(b.total_amount, 0);
+      const billTitle = decrypt(b.title);
+      const paidByName = decrypt(b.paid_by_name) || (isUserPayer ? 'You' : 'Friend');
 
       totalBilled += totalAmount;
 
@@ -193,31 +197,42 @@ exports.getSplitBills = async (req, res) => {
       let othersPaidShare = 0;
       let remainingToCollect = 0;
 
+      const decryptedParts = parts.map((p) => {
+        const share = decryptNumber(p.share_amount, 0);
+        const paid = decryptNumber(p.amount_paid, 0);
+        const pName = decrypt(p.participant_name);
+        return {
+          ...p,
+          participant_name: pName,
+          share_amount: share,
+          amount_paid: paid,
+          notes: decrypt(p.notes),
+        };
+      });
+
       if (isUserPayer) {
         totalPaidByMe += totalAmount;
 
-        parts.forEach((p) => {
-          const share = parseFloat(p.share_amount || 0);
-          const paid = parseFloat(p.amount_paid || 0);
-          othersTotalShare += share;
-          othersPaidShare += paid;
+        decryptedParts.forEach((p) => {
+          othersTotalShare += p.share_amount;
+          othersPaidShare += p.amount_paid;
 
           const fRec = getFriendRecord(p.participant_name);
           if (fRec) {
             if (!p.is_paid) {
-              const unpaid = Math.max(0, share - paid);
+              const unpaid = Math.max(0, p.share_amount - p.amount_paid);
               fRec.theyOweYou += unpaid;
               fRec.unpaidCount += 1;
               totalOwedToMe += unpaid;
             } else {
-              totalRecovered += paid;
+              totalRecovered += p.amount_paid;
             }
           }
         });
 
         remainingToCollect = Math.max(0, othersTotalShare - othersPaidShare);
       } else {
-        const payerName = b.paid_by_name || 'Friend';
+        const payerName = paidByName;
         const fRec = getFriendRecord(payerName);
 
         if (b.is_my_share_paid) {
@@ -230,17 +245,22 @@ exports.getSplitBills = async (req, res) => {
           }
         }
 
-        parts.forEach((p) => {
-          othersTotalShare += parseFloat(p.share_amount || 0);
-          othersPaidShare += parseFloat(p.amount_paid || 0);
+        decryptedParts.forEach((p) => {
+          othersTotalShare += p.share_amount;
+          othersPaidShare += p.amount_paid;
         });
       }
 
       return {
         ...b,
+        title: billTitle,
+        my_share: myShare,
+        total_amount: totalAmount,
+        notes: decrypt(b.notes),
+        account_name: decrypt(b.account_name),
         payer_type: b.payer_type || 'user',
-        paid_by_name: b.paid_by_name || (isUserPayer ? 'You' : 'Friend'),
-        participants: parts,
+        paid_by_name: paidByName,
+        participants: decryptedParts,
         othersTotalShare,
         othersPaidShare,
         remainingToCollect,
@@ -327,6 +347,12 @@ exports.createSplitBill = async (req, res) => {
     const cleanPaidBy = isUserPayer ? 'You' : (paid_by_name?.trim() || 'Friend');
     const isMySharePaid = isUserPayer ? true : false;
 
+    const encTitle = encrypt(title.trim());
+    const encTotal = encryptNumber(numTotal);
+    const encMyShare = encryptNumber(numMyShare);
+    const encNotes = encrypt(notes || null);
+    const encPaidBy = encrypt(cleanPaidBy);
+
     // 1. Create split bill header
     const billRes = await client.query(
       `INSERT INTO public.split_bills (
@@ -338,15 +364,15 @@ exports.createSplitBill = async (req, res) => {
       [
         userId,
         account_id || null,
-        title.trim(),
-        numTotal,
-        numMyShare,
+        encTitle,
+        encTotal,
+        encMyShare,
         payer_type,
-        cleanPaidBy,
+        encPaidBy,
         isMySharePaid,
         split_method,
         bill_date || null,
-        notes || null,
+        encNotes,
       ]
     );
 
@@ -357,10 +383,15 @@ exports.createSplitBill = async (req, res) => {
       for (const p of participants) {
         if (p.name && parseFloat(p.share) > 0) {
           const shareAmount = parseFloat(p.share);
+          const encPartName = encrypt(p.name.trim());
+          const encPartShare = encryptNumber(shareAmount);
+          const encPartPaid = encryptNumber(0);
+          const encPartNotes = p.notes ? encrypt(p.notes) : null;
+
           await client.query(
             `INSERT INTO public.split_bill_participants (split_bill_id, participant_name, participant_contact, share_amount, amount_paid, is_paid, notes)
-             VALUES ($1, $2, $3, $4, 0.00, FALSE, $5)`,
-            [newBill.id, p.name.trim(), p.contact || null, shareAmount, p.notes || null]
+             VALUES ($1, $2, $3, $4, $5, FALSE, $6)`,
+            [newBill.id, encPartName, p.contact || null, encPartShare, encPartPaid, encPartNotes]
           );
 
           if (isUserPayer) {
@@ -381,17 +412,16 @@ exports.createSplitBill = async (req, res) => {
 
     // 3. Ledger Updates & Google Pay Style Netting Check
     if (isUserPayer) {
-      // User paid the full bill upfront -> debit user's bank account
+      // User paid the full bill upfront -> debit user's bank account atomically
       if (account_id) {
-        await client.query(
-          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-          [numTotal, account_id, userId]
-        );
+        await adjustAccountBalance(client, account_id, -numTotal, userId);
 
+        const encTxTitle = encrypt(`Party Bill: ${title}`);
+        const encTxNotes = encrypt(notes || `Paid full bill of ₹${numTotal}`);
         await client.query(
           `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
            VALUES ($1, $2, 'expense', $3, COALESCE($4, CURRENT_DATE), $5, $6, 'Split Bill, Party')`,
-          [userId, account_id, numTotal, bill_date || null, `Party Bill: ${title}`, notes || `Paid full bill of ₹${numTotal}`]
+          [userId, account_id, encTotal, bill_date || null, encTxTitle, encTxNotes]
         );
       }
       // Note: On "I Paid" bills, participants start as unpaid (is_paid = FALSE) so user can collect from them.
@@ -880,6 +910,203 @@ exports.settleFriendBalance = async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Settle friend error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Delete Split Bill and all related transactions, refunding balances
+exports.deleteSplitBill = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.query.user_id || req.body.user_id;
+  const id = req.params.id || req.query.id || req.body.id;
+
+  if (!userId || !id) {
+    return res.status(400).json({ success: false, error: 'User ID and Split Bill ID are required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Fetch split bill
+    const billRes = await client.query(
+      `SELECT * FROM public.split_bills WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (billRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'Split bill not found' });
+    }
+
+    const bill = billRes.rows[0];
+    const isUserPayer = (bill.payer_type || 'user') === 'user';
+    const numTotal = parseFloat(bill.total_amount || 0);
+    const numMyShare = parseFloat(bill.my_share || 0);
+
+    // 2. If user was the payer (they paid numTotal upfront from their bank account)
+    if (isUserPayer && bill.account_id && numTotal > 0) {
+      // Refund the upfront bill debit back to user's bank account
+      await client.query(
+        `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+        [numTotal, bill.account_id, userId]
+      );
+    }
+
+    // 3. If friend was payer and user had paid their share
+    if (!isUserPayer && bill.is_my_share_paid && numMyShare > 0) {
+      const payingAccId = bill.my_share_account_id || bill.account_id;
+      if (payingAccId) {
+        // Revert my_share debit if an actual expense transaction was logged
+        const txCheck = await client.query(
+          `SELECT id, amount, account_id FROM public.transactions 
+           WHERE user_id = $1 AND tags LIKE $2 AND type = 'expense'`,
+          [userId, `%BillId:${id}%`]
+        );
+        for (const tx of txCheck.rows) {
+          const amt = parseFloat(tx.amount || 0);
+          await client.query(
+            `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+            [amt, tx.account_id, userId]
+          );
+        }
+      }
+    }
+
+    // 4. Fetch participants and revert any received reimbursement payments that were credited
+    const partsRes = await client.query(
+      `SELECT * FROM public.split_bill_participants WHERE split_bill_id = $1`,
+      [id]
+    );
+
+    for (const p of partsRes.rows) {
+      const txRes = await client.query(
+        `SELECT id, amount, account_id FROM public.transactions 
+         WHERE user_id = $1 AND tags LIKE $2 AND type = 'income'`,
+        [userId, `%PartId:${p.id}%`]
+      );
+
+      for (const tx of txRes.rows) {
+        const amt = parseFloat(tx.amount || 0);
+        await client.query(
+          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
+          [amt, tx.account_id, userId]
+        );
+      }
+    }
+
+    // 5. Delete all transactions linked to this split bill and its participants
+    await client.query(
+      `DELETE FROM public.transactions 
+       WHERE user_id = $1 AND (
+         tags LIKE $2 OR 
+         title = $3 OR 
+         tags LIKE $4
+       )`,
+      [
+        userId,
+        `%BillId:${id}%`,
+        `Party Bill: ${bill.title}`,
+        `%Split Reimbursement%`,
+      ]
+    );
+
+    // Also specifically delete by PartIds
+    if (partsRes.rows.length > 0) {
+      for (const p of partsRes.rows) {
+        await client.query(
+          `DELETE FROM public.transactions WHERE user_id = $1 AND tags LIKE $2`,
+          [userId, `%PartId:${p.id}%`]
+        );
+      }
+    }
+
+    // 6. Delete reminders/notifications
+    await client.query(
+      `DELETE FROM public.reminders_notifications 
+       WHERE user_id = $1 AND reference_type = 'split_bill' AND reference_id = $2`,
+      [userId, id]
+    );
+
+    // 7. Delete participants and split bill
+    await client.query(`DELETE FROM public.split_bill_participants WHERE split_bill_id = $1`, [id]);
+    await client.query(`DELETE FROM public.split_bills WHERE id = $1 AND user_id = $2`, [id, userId]);
+
+    await client.query('COMMIT');
+    res.status(200).json({ success: true, message: 'Split bill and all associated transactions deleted successfully' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Delete split bill error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Update split bill details (title, notes, bill_date)
+exports.updateSplitBill = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+  const { id } = req.params;
+  const { title, notes, bill_date } = req.body;
+
+  if (!userId || !id) {
+    return res.status(400).json({ success: false, error: 'User ID and Split Bill ID are required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const billRes = await client.query(
+      `SELECT * FROM public.split_bills WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (billRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'Split bill not found' });
+    }
+
+    const oldBill = billRes.rows[0];
+    const newTitle = title !== undefined ? title.trim() : oldBill.title;
+    const newNotes = notes !== undefined ? encrypt(notes) : oldBill.notes;
+    const newDate = bill_date || oldBill.bill_date;
+
+    const updatedBillRes = await client.query(
+      `UPDATE public.split_bills
+       SET title = $1, notes = $2, bill_date = $3, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4 AND user_id = $5
+       RETURNING *`,
+      [newTitle, newNotes, newDate, id, userId]
+    );
+
+    // If title or date changed, update linked main transaction if any
+    if (newTitle !== oldBill.title || newDate !== oldBill.bill_date) {
+      await client.query(
+        `UPDATE public.transactions
+         SET title = $1, transaction_date = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE user_id = $3 AND (tags LIKE $4 OR title = $5)`,
+        [
+          `Party Bill: ${newTitle}`,
+          newDate,
+          userId,
+          `%SplitId:${id}%`,
+          `Party Bill: ${oldBill.title}`,
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    const decryptedBill = decryptRow(updatedBillRes.rows[0], ['notes']);
+    res.status(200).json({
+      success: true,
+      message: 'Split bill updated successfully',
+      splitBill: decryptedBill,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Update split bill error:', error);
     res.status(500).json({ success: false, error: error.message });
   } finally {
     client.release();

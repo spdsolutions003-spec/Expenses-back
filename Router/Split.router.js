@@ -7,5 +7,8 @@ router.post('/', SplitController.createSplitBill);
 router.post('/pay', SplitController.updateParticipantPayment);
 router.post('/pay-my-share', SplitController.payMyShare);
 router.post('/settle-friend', SplitController.settleFriendBalance);
+router.put('/:id', SplitController.updateSplitBill);
+router.delete('/:id', SplitController.deleteSplitBill);
+router.delete('/', SplitController.deleteSplitBill);
 
 module.exports = router;

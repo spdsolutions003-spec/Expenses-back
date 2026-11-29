@@ -23,7 +23,7 @@
     CREATE TABLE public.users (
         id SERIAL PRIMARY KEY,
         username VARCHAR(50) UNIQUE NOT NULL,
-        pin VARCHAR(4) NOT NULL CHECK (pin ~ '^[0-9]{4}$'), -- Exactly 4 numeric digits (e.g. 1234)
+        pin VARCHAR(255) NOT NULL, -- Bcrypt hashed 4-digit PIN
         full_name VARCHAR(150) NOT NULL,
         avatar_url TEXT,
         currency VARCHAR(10) DEFAULT '₹',

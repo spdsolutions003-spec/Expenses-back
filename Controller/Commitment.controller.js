@@ -1,4 +1,6 @@
 const db = require('../db');
+const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
+const { adjustAccountBalance } = require('../utils/accountHelper');
 
 // Ensure recurring_commitments table exists automatically
 let tableInitialized = false;
@@ -157,6 +159,8 @@ exports.getCommitments = async (req, res) => {
       [userId]
     );
 
+    const decryptedRows = decryptRows(result.rows, ['title', 'notes', 'policy_or_loan_number', 'account_name', 'amount', 'previous_credit']);
+
     const now = new Date();
     const currentMonth = now.getMonth() + 1;
     const currentYear = now.getFullYear();
@@ -170,7 +174,7 @@ exports.getCommitments = async (req, res) => {
     let totalAccumulatedWealth = 0;
     let totalProjectedMaturity = 0;
 
-    const enriched = result.rows.map((c) => {
+    const enriched = decryptedRows.map((c) => {
       const amount = parseFloat(c.amount || 0);
       const total = parseInt(c.total_installments, 10) || 0;
       const paid = parseInt(c.installments_paid, 10) || 0;
@@ -333,6 +337,10 @@ exports.createCommitment = async (req, res) => {
     const numRate = interest_rate !== undefined && interest_rate !== '' ? parseFloat(interest_rate) : defaultRate;
     const cleanDueMonths = due_months ? String(due_months).trim() : 'all';
 
+    const encTitle = encrypt(title.trim());
+    const encAmount = encryptNumber(numAmount);
+    const encPreviousCredit = encryptNumber(numPreviousCredit);
+
     const result = await db.query(
       `INSERT INTO public.recurring_commitments (
          user_id, account_id, title, type, amount, frequency,
@@ -344,23 +352,23 @@ exports.createCommitment = async (req, res) => {
       [
         userId,
         account_id,
-        title.trim(),
+        encTitle,
         type,
-        numAmount,
+        encAmount,
         frequency,
         numDueDay,
         cleanDueMonths,
         numTotal,
         numPaid,
-        numPreviousCredit,
+        encPreviousCredit,
         numRate,
         start_date || null,
-        policy_or_loan_number ? policy_or_loan_number.trim() : null,
-        notes ? notes.trim() : null,
+        policy_or_loan_number ? encrypt(policy_or_loan_number.trim()) : null,
+        notes ? encrypt(notes.trim()) : null,
       ]
     );
 
-    const newCommitment = result.rows[0];
+    const newCommitment = decryptRow(result.rows[0], ['title', 'notes', 'policy_or_loan_number', 'amount', 'previous_credit']);
 
     // Create a reminder notification in reminders_notifications table
     try {
@@ -416,15 +424,14 @@ exports.payInstallment = async (req, res) => {
     }
 
     const c = cRes.rows[0];
-    const amount = parseFloat(c.amount);
+    const amount = decryptNumber(c.amount, 0);
+    const title = decrypt(c.title);
+    const policyNumber = decrypt(c.policy_or_loan_number);
     const nextPaidCount = (parseInt(c.installments_paid, 10) || 0) + 1;
     const isCompleted = c.total_installments > 0 && nextPaidCount >= c.total_installments;
 
-    // 1. Debit linked bank account
-    await client.query(
-      `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-      [amount, c.account_id, userId]
-    );
+    // 1. Debit linked bank account atomically
+    await adjustAccountBalance(client, c.account_id, -amount, userId);
 
     // 2. Record expense transaction
     const typeLabel =
@@ -438,10 +445,14 @@ exports.payInstallment = async (req, res) => {
         ? 'SIP Investment'
         : 'Recurring Bill';
 
-    const transTitle = `${typeLabel}: ${c.title} (#${nextPaidCount}/${c.total_installments})`;
-    const transNotes = c.policy_or_loan_number
-      ? `Installment #${nextPaidCount}. Account/Policy: ${c.policy_or_loan_number}`
-      : `Installment #${nextPaidCount} for ${c.title}`;
+    const transTitle = `${typeLabel}: ${title} (#${nextPaidCount}/${c.total_installments})`;
+    const transNotes = policyNumber
+      ? `Installment #${nextPaidCount}. Account/Policy: ${policyNumber}`
+      : `Installment #${nextPaidCount} for ${title}`;
+
+    const encAmount = encryptNumber(amount);
+    const encTransTitle = encrypt(transTitle);
+    const encTransNotes = encrypt(transNotes);
 
     await client.query(
       `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
@@ -449,9 +460,9 @@ exports.payInstallment = async (req, res) => {
       [
         userId,
         c.account_id,
-        amount,
-        transTitle,
-        transNotes,
+        encAmount,
+        encTransTitle,
+        encTransNotes,
         `${c.type.toUpperCase()}, Recurring, Installment`,
       ]
     );
