@@ -1,5 +1,6 @@
 const db = require('../db');
 const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
+const { reconcileAccountBalances } = require('../utils/accountHelper');
 
 // Safely adjust encrypted account balance atomically
 async function adjustAccountBalance(client, accountId, deltaAmount, userId) {
@@ -303,7 +304,7 @@ exports.deleteTransaction = async (req, res) => {
   }
 };
 
-// Cleanup duplicate transactions (e.g. repeated split clicks) and adjust balances
+// Cleanup duplicate transactions (e.g. repeated clicks/splits) and re-synchronize balances
 exports.cleanupDuplicates = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
 
@@ -315,43 +316,46 @@ exports.cleanupDuplicates = async (req, res) => {
   try {
     await client.query('BEGIN');
 
-    // Find duplicates partitioned by user, account, type, amount, date, and title
-    const dupRes = await client.query(
-      `WITH ranked AS (
-         SELECT id, account_id, amount, type, title,
-                ROW_NUMBER() OVER (
-                  PARTITION BY user_id, account_id, type, amount, transaction_date, title
-                  ORDER BY id ASC
-                ) as rn
-         FROM public.transactions
-         WHERE user_id = $1
-       )
-       SELECT * FROM ranked WHERE rn > 1`,
+    // Fetch all transactions for this user to inspect decrypted values
+    const txRes = await client.query(
+      `SELECT id, account_id, to_account_id, type, amount, transaction_date, title, notes, tags
+       FROM public.transactions
+       WHERE user_id = $1
+       ORDER BY id ASC`,
       [userId]
     );
 
-    const duplicates = dupRes.rows;
-    for (const dup of duplicates) {
-      const amount = parseFloat(dup.amount);
-      if (dup.type === 'income') {
-        await client.query(
-          `UPDATE public.accounts SET balance = balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-          [amount, dup.account_id, userId]
-        );
-      } else if (dup.type === 'expense') {
-        await client.query(
-          `UPDATE public.accounts SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND user_id = $3`,
-          [amount, dup.account_id, userId]
-        );
+    const seen = new Map();
+    const duplicateIds = [];
+
+    for (const tx of txRes.rows) {
+      const amt = decryptNumber(tx.amount, 0).toFixed(2);
+      const title = (decrypt(tx.title) || '').trim().toLowerCase();
+      const date = tx.transaction_date ? new Date(tx.transaction_date).toISOString().slice(0, 10) : '';
+      const key = `${tx.account_id}_${tx.type}_${amt}_${date}_${title}`;
+
+      if (seen.has(key)) {
+        duplicateIds.push(tx.id);
+      } else {
+        seen.set(key, tx.id);
       }
-      await client.query(`DELETE FROM public.transactions WHERE id = $1 AND user_id = $2`, [dup.id, userId]);
     }
+
+    if (duplicateIds.length > 0) {
+      await client.query(
+        `DELETE FROM public.transactions WHERE id = ANY($1::int[]) AND user_id = $2`,
+        [duplicateIds, userId]
+      );
+    }
+
+    // Re-synchronize account balances directly from the clean transaction ledger
+    await reconcileAccountBalances(client, userId);
 
     await client.query('COMMIT');
     res.status(200).json({
       success: true,
-      message: `Cleaned up ${duplicates.length} duplicate transaction(s) and synchronized balances`,
-      cleanedCount: duplicates.length,
+      message: `Cleaned up ${duplicateIds.length} duplicate transaction(s) and synchronized balances with ledger.`,
+      cleanedCount: duplicateIds.length,
     });
   } catch (error) {
     await client.query('ROLLBACK');

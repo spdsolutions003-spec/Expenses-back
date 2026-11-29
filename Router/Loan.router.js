@@ -5,5 +5,8 @@ const LoanController = require('../Controller/Loan.controller');
 router.get('/', LoanController.getLoans);
 router.post('/', LoanController.createLoan);
 router.post('/repay', LoanController.recordRepayment);
+router.post('/sync', LoanController.syncLoansWithBank);
+router.put('/:id', LoanController.updateLoan);
+router.delete('/:id', LoanController.deleteLoan);
 
 module.exports = router;

@@ -1,5 +1,6 @@
 const db = require('../db');
 const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
+const { reconcileAccountBalances } = require('../utils/accountHelper');
 
 // Get all accounts and wallet summary for a user
 exports.getAccounts = async (req, res) => {
@@ -10,6 +11,9 @@ exports.getAccounts = async (req, res) => {
   }
 
   try {
+    // Reconcile and auto-heal account balances directly from all transactions
+    await reconcileAccountBalances(db, userId);
+
     const result = await db.query(
       `SELECT id, user_id, account_name, account_type, balance, currency, color_hex, icon_name, is_primary, notes, updated_at
        FROM public.accounts
@@ -30,15 +34,63 @@ exports.getAccounts = async (req, res) => {
       if (acc.account_type === 'savings') savingsBalance += b;
     });
 
+    // Compute credit and debit totals per bank account directly from the ledger
+    const txRes = await db.query(
+      `SELECT account_id, to_account_id, type, amount FROM public.transactions WHERE user_id = $1`,
+      [userId]
+    );
+
+    const accMetrics = {};
+    accounts.forEach((a) => {
+      accMetrics[a.id] = { credits: 0, debits: 0, count: 0 };
+    });
+
+    for (const t of txRes.rows) {
+      const amt = decryptNumber(t.amount, 0);
+      if (t.type === 'income') {
+        if (accMetrics[t.account_id]) {
+          accMetrics[t.account_id].credits += amt;
+          accMetrics[t.account_id].count++;
+        }
+      } else if (t.type === 'expense') {
+        if (accMetrics[t.account_id]) {
+          accMetrics[t.account_id].debits += amt;
+          accMetrics[t.account_id].count++;
+        }
+      } else if (t.type === 'transfer') {
+        if (accMetrics[t.account_id]) {
+          accMetrics[t.account_id].debits += amt;
+          accMetrics[t.account_id].count++;
+        }
+        if (accMetrics[t.to_account_id]) {
+          accMetrics[t.to_account_id].credits += amt;
+          accMetrics[t.to_account_id].count++;
+        }
+      }
+    }
+
+    const enrichedAccounts = accounts.map((acc) => {
+      const m = accMetrics[acc.id] || { credits: 0, debits: 0, count: 0 };
+      const credits = Math.round(m.credits * 100) / 100;
+      const debits = Math.round(m.debits * 100) / 100;
+      return {
+        ...acc,
+        total_credits: credits,
+        total_debits: debits,
+        net_flow: Math.round((credits - debits) * 100) / 100,
+        transaction_count: m.count,
+      };
+    });
+
     res.status(200).json({
       success: true,
       summary: {
-        totalNetWorth: netWorth,
-        mainBalance,
-        savingsBalance,
+        totalNetWorth: Math.round(netWorth * 100) / 100,
+        mainBalance: Math.round(mainBalance * 100) / 100,
+        savingsBalance: Math.round(savingsBalance * 100) / 100,
         accountCount: accounts.length,
       },
-      accounts,
+      accounts: enrichedAccounts,
     });
   } catch (error) {
     console.error('Get accounts error:', error);
@@ -105,46 +157,91 @@ exports.createAccount = async (req, res) => {
   }
 };
 
-// Update an existing bank account name, type, or notes
+// Update an existing bank account name, type, notes, or balance adjustment
 exports.updateAccount = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const { id } = req.params;
-  const { account_name, account_type, notes, color_hex, is_primary } = req.body;
+  const { account_name, account_type, notes, color_hex, is_primary, balance } = req.body;
 
   if (!userId || !account_name) {
     return res.status(400).json({ success: false, error: 'User ID and Bank Account Name are required' });
   }
 
+  const client = await db.pool.connect();
   try {
-    const encAccountName = encrypt(account_name.trim());
-    const encNotes = notes !== undefined ? encrypt(notes) : null;
+    await client.query('BEGIN');
 
-    const result = await db.query(
+    const accRes = await client.query(
+      `SELECT * FROM public.accounts WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (accRes.rows.length === 0) {
+      throw new Error('Bank account not found or access denied');
+    }
+
+    const currentAcc = accRes.rows[0];
+    const currentBal = decryptNumber(currentAcc.balance, 0);
+
+    let targetBal = currentBal;
+    if (balance !== undefined && balance !== null && !isNaN(parseFloat(balance))) {
+      targetBal = Math.round(parseFloat(balance) * 100) / 100;
+      const delta = targetBal - currentBal;
+
+      if (Math.abs(delta) > 0.009) {
+        const encDelta = encryptNumber(Math.abs(delta));
+        if (delta > 0) {
+          const encTitle = encrypt('Balance Adjustment / Addition');
+          const encNotes = encrypt('Balance adjustment in bank settings');
+          await client.query(
+            `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+             VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, 'Balance Adjustment')`,
+            [userId, id, encDelta, encTitle, encNotes]
+          );
+        } else {
+          const encTitle = encrypt('Balance Adjustment / Correction');
+          const encNotes = encrypt('Balance adjustment in bank settings');
+          await client.query(
+            `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+             VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, 'Balance Adjustment')`,
+            [userId, id, encDelta, encTitle, encNotes]
+          );
+        }
+      }
+    }
+
+    const encAccountName = encrypt(account_name.trim());
+    const encNotes = notes !== undefined ? encrypt(notes) : currentAcc.notes;
+    const encBal = encryptNumber(targetBal);
+
+    const result = await client.query(
       `UPDATE public.accounts
        SET account_name = $1,
            account_type = COALESCE($2, account_type),
            notes = COALESCE($3, notes),
            color_hex = COALESCE($4, color_hex),
            is_primary = COALESCE($5, is_primary),
+           balance = $6,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $6 AND user_id = $7
+       WHERE id = $7 AND user_id = $8
        RETURNING *`,
-      [encAccountName, account_type || null, encNotes, color_hex || null, is_primary !== undefined ? is_primary : null, id, userId]
+      [encAccountName, account_type || null, encNotes, color_hex || null, is_primary !== undefined ? is_primary : null, encBal, id, userId]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, error: 'Bank account not found or access denied' });
-    }
+    await client.query('COMMIT');
 
-    const decryptedAcc = decryptRow(result.rows[0], ['account_name', 'notes']);
+    const decryptedAcc = decryptRow(result.rows[0], ['account_name', 'notes', 'balance']);
     res.status(200).json({
       success: true,
       message: 'Bank account updated successfully',
       account: decryptedAcc,
     });
   } catch (error) {
+    await client.query('ROLLBACK');
     console.error('Update account error:', error);
     res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
   }
 };
 

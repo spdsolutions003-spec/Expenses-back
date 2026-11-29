@@ -1,8 +1,8 @@
 const db = require('../db');
 const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
-const { adjustAccountBalance } = require('../utils/accountHelper');
+const { adjustAccountBalance, reconcileAccountBalances } = require('../utils/accountHelper');
 
-// Get all loans / money sent for help
+// Get all loans / safekeeping / money sent for help
 exports.getLoans = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.query.user_id;
 
@@ -37,6 +37,10 @@ exports.getLoans = async (req, res) => {
     let totalBorrowRepaid = 0;
     let totalBorrowPending = 0;
 
+    let totalSafekeeping = 0;
+    let totalSafekeepingReturned = 0;
+    let totalSafekeepingPending = 0;
+
     const loans = result.rows.map((row) => {
       const orig = decryptNumber(row.original_amount, 0);
       const repaid = decryptNumber(row.amount_repaid, 0);
@@ -47,6 +51,12 @@ exports.getLoans = async (req, res) => {
         totalRecovered += repaid;
         if (row.status !== 'settled') {
           totalPending += remaining;
+        }
+      } else if (row.direction === 'safekeeping') {
+        totalSafekeeping += orig;
+        totalSafekeepingReturned += repaid;
+        if (row.status !== 'settled') {
+          totalSafekeepingPending += remaining;
         }
       } else if (row.direction === 'borrowed') {
         totalBorrowed += orig;
@@ -77,6 +87,9 @@ exports.getLoans = async (req, res) => {
         totalBorrowed: Math.round(totalBorrowed * 100) / 100,
         totalBorrowRepaid: Math.round(totalBorrowRepaid * 100) / 100,
         totalBorrowPending: Math.round(totalBorrowPending * 100) / 100,
+        totalSafekeeping: Math.round(totalSafekeeping * 100) / 100,
+        totalSafekeepingReturned: Math.round(totalSafekeepingReturned * 100) / 100,
+        totalSafekeepingPending: Math.round(totalSafekeepingPending * 100) / 100,
         activeCount: loans.filter((l) => l.status !== 'settled').length,
       },
       loans,
@@ -87,13 +100,13 @@ exports.getLoans = async (req, res) => {
   }
 };
 
-// Create a new loan (Money sent for help)
+// Create a new loan, borrowed help, or friend safekeeping vault deposit
 exports.createLoan = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const { account_id, person_name, person_phone, direction = 'lent', amount, due_date, reason_notes, notify_enabled = true } = req.body;
 
   if (!userId || !account_id || !person_name || !amount) {
-    return res.status(400).json({ success: false, error: 'User ID, Wallet Account, Person Name, and Amount are required' });
+    return res.status(400).json({ success: false, error: 'User ID, Bank Account, Person Name, and Amount are required' });
   }
 
   const client = await db.pool.connect();
@@ -120,35 +133,65 @@ exports.createLoan = async (req, res) => {
 
     const newLoan = loanRes.rows[0];
 
-    // 2. Adjust account balance atomically and record financial transaction based on direction
+    // 2. Adjust account balance atomically & record financial bank transaction with unique LoanId tag
+    const encTag = encrypt(
+      direction === 'safekeeping'
+        ? `Helping Hand, Safekeeping Vault, LoanId:${newLoan.id}`
+        : direction === 'lent'
+        ? `Helping Hand, Loan Lent, LoanId:${newLoan.id}`
+        : `Helping Hand, Loan Borrowed, LoanId:${newLoan.id}`
+    );
+
     if (direction === 'lent') {
+      // User sent money to friend -> Debit Bank (-₹Amount)
       await adjustAccountBalance(client, account_id, -numAmount, userId);
 
       const encTxNotes = encrypt(reason_notes || 'Money lent for emergency support');
       const encTxTitle = encrypt(`Sent for help to ${person_name.trim()}`);
       await client.query(
         `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-         VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, 'Helping Hand, Loan Lent')`,
-        [userId, account_id, encOriginal, encTxTitle, encTxNotes]
+         VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, $6)`,
+        [userId, account_id, encOriginal, encTxTitle, encTxNotes, encTag]
       );
-    } else if (direction === 'borrowed') {
+    } else if (direction === 'safekeeping') {
+      // Friend sent money for safekeeping in vault -> Credit Bank (+₹Amount)
       await adjustAccountBalance(client, account_id, numAmount, userId);
 
-      const encTxNotes = encrypt(reason_notes || 'Money borrowed for support');
+      const encTxNotes = encrypt(reason_notes || `Safekeeping money held in safe vault for ${person_name.trim()}`);
+      const encTxTitle = encrypt(`Safekeeping Deposit: From ${person_name.trim()}`);
+      await client.query(
+        `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+         VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, $6)`,
+        [userId, account_id, encOriginal, encTxTitle, encTxNotes, encTag]
+      );
+    } else if (direction === 'borrowed') {
+      // User borrowed money from friend -> Credit Bank (+₹Amount)
+      await adjustAccountBalance(client, account_id, numAmount, userId);
+
+      const encTxNotes = encrypt(reason_notes || 'Money borrowed for emergency support');
       const encTxTitle = encrypt(`Borrowed from ${person_name.trim()}`);
       await client.query(
         `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-         VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, 'Helping Hand, Loan Borrowed')`,
-        [userId, account_id, encOriginal, encTxTitle, encTxNotes]
+         VALUES ($1, $2, 'income', $3, CURRENT_DATE, $4, $5, $6)`,
+        [userId, account_id, encOriginal, encTxTitle, encTxNotes, encTag]
       );
     }
 
     // 3. Create reminder notification if notify_enabled and due_date exists
     if (notify_enabled && due_date) {
-      const notifTitle = direction === 'lent' ? `Repayment Due: ${person_name}` : `Return Money Due: ${person_name}`;
-      const notifMsg = direction === 'lent'
-        ? `${person_name} owes ₹${numAmount.toLocaleString('en-IN')} for emergency help. Due on ${due_date}.`
-        : `You need to return ₹${numAmount.toLocaleString('en-IN')} to ${person_name}. Due on ${due_date}.`;
+      let notifTitle = '';
+      let notifMsg = '';
+
+      if (direction === 'lent') {
+        notifTitle = `Repayment Due: ${person_name}`;
+        notifMsg = `${person_name} owes ₹${numAmount.toLocaleString('en-IN')} for emergency help. Due on ${due_date}.`;
+      } else if (direction === 'safekeeping') {
+        notifTitle = `Return Safekeeping: ${person_name}`;
+        notifMsg = `Reminder to return ₹${numAmount.toLocaleString('en-IN')} held in safekeeping for ${person_name}. Due on ${due_date}.`;
+      } else {
+        notifTitle = `Return Money Due: ${person_name}`;
+        notifMsg = `You need to return ₹${numAmount.toLocaleString('en-IN')} to ${person_name}. Due on ${due_date}.`;
+      }
 
       await client.query(
         `INSERT INTO public.reminders_notifications (user_id, title, message, type, reference_type, reference_id, reminder_date)
@@ -157,16 +200,20 @@ exports.createLoan = async (req, res) => {
       );
     }
 
+    // Reconcile and auto-heal bank balances with clean ledger
+    await reconcileAccountBalances(client, userId);
+
     await client.query('COMMIT');
     const decryptedNewLoan = {
       ...newLoan,
       original_amount: numAmount,
       amount_repaid: 0,
+      remaining_amount: numAmount,
       person_name: person_name.trim(),
       person_phone: person_phone,
       reason_notes: reason_notes,
     };
-    res.status(201).json({ success: true, message: 'Help/Loan recorded successfully', loan: decryptedNewLoan });
+    res.status(201).json({ success: true, message: 'Help record created and bank account synchronized successfully!', loan: decryptedNewLoan });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Create loan error:', error);
@@ -176,13 +223,13 @@ exports.createLoan = async (req, res) => {
   }
 };
 
-// Record a repayment (receiving money back)
+// Record a repayment (receiving money back or returning safekeeping / borrowed money)
 exports.recordRepayment = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const { loan_id, account_id, amount, payment_date, notes } = req.body;
 
   if (!userId || !loan_id || !account_id || !amount) {
-    return res.status(400).json({ success: false, error: 'User ID, Loan ID, Receiving Wallet, and Amount are required' });
+    return res.status(400).json({ success: false, error: 'User ID, Loan ID, Bank Account, and Amount are required' });
   }
 
   const client = await db.pool.connect();
@@ -211,7 +258,7 @@ exports.recordRepayment = async (req, res) => {
     const personName = decrypt(loan.person_name);
 
     // 1. Log repayment
-    const encRepayNotes = encrypt(notes || 'Received back via helping hand repayment');
+    const encRepayNotes = encrypt(notes || 'Helping hand repayment / return');
     const encRepayAmount = encryptNumber(numAmount);
     await client.query(
       `INSERT INTO public.loan_repayments (loan_id, account_id, amount, payment_date, notes)
@@ -228,17 +275,28 @@ exports.recordRepayment = async (req, res) => {
     );
 
     // 3. Update account balance atomically:
-    // If borrowed: user returns borrowed money -> debit account
-    // If lent: user receives money back -> credit account
-    if (loan.direction === 'borrowed') {
+    // If borrowed or safekeeping: user returns money -> DEBIT account (-₹Amount)
+    // If lent: friend returns money to user -> CREDIT account (+₹Amount)
+    if (loan.direction === 'borrowed' || loan.direction === 'safekeeping') {
       await adjustAccountBalance(client, account_id, -numAmount, userId);
 
-      const encTxTitle = encrypt(`Repaid borrowed money to ${personName}`);
-      const encTxNotes = encrypt(notes || 'Returned borrowed money');
+      const isSafekeeping = loan.direction === 'safekeeping';
+      const encTxTitle = encrypt(
+        isSafekeeping
+          ? `Returned Safekeeping Money to ${personName}`
+          : `Repaid borrowed money to ${personName}`
+      );
+      const encTxNotes = encrypt(
+        notes || (isSafekeeping ? 'Returned safekeeping vault funds' : 'Returned borrowed money')
+      );
+      const defaultTag = isSafekeeping
+        ? 'Safekeeping Return, Helping Hand'
+        : 'Loan Repayment, Helping Hand';
+
       await client.query(
         `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-         VALUES ($1, $2, 'expense', $3, COALESCE($4, CURRENT_DATE), $5, $6, 'Loan Repayment, Helping Hand')`,
-        [userId, account_id, encRepayAmount, payment_date || null, encTxTitle, encTxNotes]
+         VALUES ($1, $2, 'expense', $3, COALESCE($4, CURRENT_DATE), $5, $6, $7)`,
+        [userId, account_id, encRepayAmount, payment_date || null, encTxTitle, encTxNotes, defaultTag]
       );
     } else {
       await adjustAccountBalance(client, account_id, numAmount, userId);
@@ -252,10 +310,13 @@ exports.recordRepayment = async (req, res) => {
       );
     }
 
+    // Keep bank balances synchronized with the clean transaction ledger
+    await reconcileAccountBalances(client, userId);
+
     await client.query('COMMIT');
     res.status(200).json({
       success: true,
-      message: newStatus === 'settled' ? 'Loan fully settled!' : 'Partial repayment recorded',
+      message: newStatus === 'settled' ? 'Record fully settled!' : 'Partial repayment recorded',
       remaining: Math.max(0, original - newRepaid),
       status: newStatus,
     });
@@ -263,6 +324,324 @@ exports.recordRepayment = async (req, res) => {
     await client.query('ROLLBACK');
     console.error('Record repayment error:', error);
     res.status(500).json({ success: false, error: error.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Reconcile and synchronize all existing loans with bank accounts and transactions
+exports.syncLoansWithBank = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+
+  if (!userId) {
+    return res.status(400).json({ success: false, error: 'User ID is required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Fetch all user loans
+    const loanRes = await client.query(
+      `SELECT * FROM public.loans_helped WHERE user_id = $1`,
+      [userId]
+    );
+
+    // Fetch all user transactions to check in memory with AES decryption
+    const txRes = await client.query(
+      `SELECT id, account_id, type, amount, title, tags FROM public.transactions WHERE user_id = $1`,
+      [userId]
+    );
+
+    const decryptedTxs = txRes.rows.map((t) => ({
+      id: t.id,
+      account_id: t.account_id,
+      type: t.type,
+      amount: decryptNumber(t.amount, 0),
+      title: (decrypt(t.title) || '').toLowerCase(),
+      tags: (decrypt(t.tags) || '').toLowerCase(),
+    }));
+
+    let syncedCount = 0;
+
+    for (const loan of loanRes.rows) {
+      const orig = decryptNumber(loan.original_amount, 0);
+      const personName = (decrypt(loan.person_name) || '').trim().toLowerCase();
+      const isLent = loan.direction === 'lent';
+      const isSafekeeping = loan.direction === 'safekeeping';
+      const expectedType = isLent ? 'expense' : 'income';
+
+      // Check if transaction already exists for this specific loan
+      const hasTx = decryptedTxs.some(
+        (t) =>
+          t.account_id === loan.account_id &&
+          t.type === expectedType &&
+          (t.tags.includes(`loanid:${loan.id}`) ||
+            (t.tags.includes('helping hand') && personName && t.title.includes(personName) && Math.abs(t.amount - orig) < 0.01))
+      );
+
+      // If missing initial transaction, inject it with unique LoanId tag
+      if (!hasTx && orig > 0) {
+        const encOrig = encryptNumber(orig);
+
+        if (isLent) {
+          await adjustAccountBalance(client, loan.account_id, -orig, userId);
+          const encTitle = encrypt(`Sent for help to ${decrypt(loan.person_name)}`);
+          const encNotes = encrypt(`Money lent to ${decrypt(loan.person_name)}`);
+          const encTag = encrypt(`Helping Hand, Loan Lent, LoanId:${loan.id}`);
+          await client.query(
+            `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+             VALUES ($1, $2, 'expense', $3, $4, $5, $6, $7)`,
+            [userId, loan.account_id, encOrig, loan.created_at, encTitle, encNotes, encTag]
+          );
+        } else {
+          await adjustAccountBalance(client, loan.account_id, orig, userId);
+          const titleText = isSafekeeping
+            ? `Safekeeping Deposit: From ${decrypt(loan.person_name)}`
+            : `Borrowed from ${decrypt(loan.person_name)}`;
+          const encTitle = encrypt(titleText);
+          const encNotes = encrypt(isSafekeeping ? 'Safekeeping vault deposit' : 'Borrowed support');
+          const encTag = encrypt(
+            isSafekeeping
+              ? `Helping Hand, Safekeeping Vault, LoanId:${loan.id}`
+              : `Helping Hand, Loan Borrowed, LoanId:${loan.id}`
+          );
+          await client.query(
+            `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
+             VALUES ($1, $2, 'income', $3, $4, $5, $6, $7)`,
+            [userId, loan.account_id, encOrig, loan.created_at, encTitle, encNotes, encTag]
+          );
+        }
+        syncedCount++;
+      }
+    }
+
+    // Always re-reconcile account balances directly against the clean ledger
+    await reconcileAccountBalances(client, userId);
+
+    await client.query('COMMIT');
+    res.status(200).json({
+      success: true,
+      message: `Bank synchronization complete! Reconciled ${syncedCount} help records with your bank accounts.`,
+      syncedCount,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Sync loans error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Delete a loan and reverse its bank impact safely (only the 1 transaction for this loan)
+exports.deleteLoan = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.query.user_id;
+  const { id } = req.params;
+
+  if (!userId || !id) {
+    return res.status(400).json({ success: false, error: 'User ID and Loan ID are required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const loanRes = await client.query(
+      `SELECT * FROM public.loans_helped WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (loanRes.rows.length === 0) {
+      throw new Error('Loan not found');
+    }
+
+    const loan = loanRes.rows[0];
+    const personName = (decrypt(loan.person_name) || '').trim().toLowerCase();
+    const orig = decryptNumber(loan.original_amount, 0);
+    const expectedType = loan.direction === 'lent' ? 'expense' : 'income';
+
+    // Look for transactions in public.transactions for this account
+    const txRes = await client.query(
+      `SELECT id, title, tags, type, amount FROM public.transactions WHERE user_id = $1 AND account_id = $2`,
+      [userId, loan.account_id]
+    );
+
+    let matchedTxId = null;
+
+    // 1. Try matching by unique LoanId tag first
+    for (const t of txRes.rows) {
+      const dTags = (decrypt(t.tags) || '').toLowerCase();
+      if (dTags.includes(`loanid:${id}`)) {
+        matchedTxId = t.id;
+        break;
+      }
+    }
+
+    // 2. Fallback: match EXACTLY ONE transaction by title, type, and amount
+    if (!matchedTxId) {
+      for (const t of txRes.rows) {
+        const dTitle = (decrypt(t.title) || '').toLowerCase();
+        const dTags = (decrypt(t.tags) || '').toLowerCase();
+        const dAmt = decryptNumber(t.amount, 0);
+        if (
+          dTags.includes('helping hand') &&
+          t.type === expectedType &&
+          personName &&
+          dTitle.includes(personName) &&
+          Math.abs(dAmt - orig) < 0.01
+        ) {
+          matchedTxId = t.id;
+          break; // Stop at first match! Never delete multiple transactions!
+        }
+      }
+    }
+
+    if (matchedTxId) {
+      await client.query(
+        `DELETE FROM public.transactions WHERE id = $1 AND user_id = $2`,
+        [matchedTxId, userId]
+      );
+    }
+
+    // Delete repayments
+    await client.query(`DELETE FROM public.loan_repayments WHERE loan_id = $1`, [id]);
+
+    // Delete loan
+    await client.query(`DELETE FROM public.loans_helped WHERE id = $1 AND user_id = $2`, [id, userId]);
+
+    // Reconcile account balances directly from the verified transaction ledger
+    await reconcileAccountBalances(client, userId);
+
+    await client.query('COMMIT');
+    res.status(200).json({ success: true, message: 'Help record removed and bank account balances synchronized with transactions.' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Delete loan error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
+    client.release();
+  }
+};
+
+// Update a loan / safekeeping record
+exports.updateLoan = async (req, res) => {
+  const userId = req.headers['x-user-id'] || req.body.user_id;
+  const { id } = req.params;
+  const {
+    person_name,
+    person_phone,
+    due_date,
+    reason_notes,
+    notify_enabled,
+    amount,
+    account_id,
+  } = req.body;
+
+  if (!userId || !id) {
+    return res.status(400).json({ success: false, error: 'User ID and Loan ID are required' });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const loanRes = await client.query(
+      `SELECT * FROM public.loans_helped WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId]
+    );
+
+    if (loanRes.rows.length === 0) {
+      throw new Error('Loan record not found');
+    }
+
+    const loan = loanRes.rows[0];
+    const oldOrig = decryptNumber(loan.original_amount, 0);
+    const repaid = decryptNumber(loan.amount_repaid, 0);
+    const oldAccountId = loan.account_id;
+
+    let newOrig = oldOrig;
+    if (amount !== undefined && amount !== null && !isNaN(parseFloat(amount))) {
+      newOrig = parseFloat(amount);
+    }
+    const targetAccountId = account_id ? parseInt(account_id, 10) : oldAccountId;
+
+    // Handle account change and amount delta balance adjustments
+    if (targetAccountId && targetAccountId !== oldAccountId) {
+      // Revert from old account
+      const oldNet = oldOrig - repaid;
+      if (loan.direction === 'lent') {
+        await adjustAccountBalance(client, oldAccountId, oldNet, userId);
+      } else {
+        await adjustAccountBalance(client, oldAccountId, -oldNet, userId);
+      }
+      // Apply to new account
+      const newNet = newOrig - repaid;
+      if (loan.direction === 'lent') {
+        await adjustAccountBalance(client, targetAccountId, -newNet, userId);
+      } else {
+        await adjustAccountBalance(client, targetAccountId, newNet, userId);
+      }
+    } else if (newOrig !== oldOrig) {
+      const delta = newOrig - oldOrig;
+      if (loan.direction === 'lent') {
+        // More lent = more deducted from bank
+        await adjustAccountBalance(client, oldAccountId, -delta, userId);
+      } else {
+        // More borrowed/safekeeping = more added to bank
+        await adjustAccountBalance(client, oldAccountId, delta, userId);
+      }
+    }
+
+    const encPersonName = person_name !== undefined ? encrypt(person_name.trim()) : loan.person_name;
+    const encPhone = person_phone !== undefined ? encrypt(person_phone ? person_phone.trim() : '') : loan.person_phone;
+    const encNotes = reason_notes !== undefined ? encrypt(reason_notes ? reason_notes.trim() : '') : loan.reason_notes;
+    const encOrig = encryptNumber(newOrig);
+    const newDueDate = due_date !== undefined ? (due_date || null) : loan.due_date;
+    const newNotify = notify_enabled !== undefined ? notify_enabled : loan.notify_enabled;
+
+    // Recalculate status
+    let newStatus = loan.status;
+    if (repaid >= newOrig) {
+      newStatus = 'settled';
+    } else if (repaid > 0) {
+      newStatus = 'partial';
+    } else {
+      newStatus = 'active';
+    }
+
+    await client.query(
+      `UPDATE public.loans_helped
+       SET person_name = $1,
+           person_phone = $2,
+           reason_notes = $3,
+           original_amount = $4,
+           account_id = $5,
+           due_date = $6,
+           notify_enabled = $7,
+           status = $8,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $9 AND user_id = $10`,
+      [
+        encPersonName,
+        encPhone,
+        encNotes,
+        encOrig,
+        targetAccountId,
+        newDueDate,
+        newNotify,
+        newStatus,
+        id,
+        userId,
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.status(200).json({ success: true, message: 'Help record updated successfully' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Update loan error:', err);
+    res.status(500).json({ success: false, error: err.message });
   } finally {
     client.release();
   }
