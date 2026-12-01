@@ -1,6 +1,7 @@
 const db = require('../db');
 const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
 const { adjustAccountBalance } = require('../utils/accountHelper');
+const { resolveCommitmentCategoryId } = require('../utils/categoryHelper');
 
 // Ensure recurring_commitments table exists automatically
 let tableInitialized = false;
@@ -29,12 +30,13 @@ async function ensureTable() {
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
     `);
-    // Ensure interest_rate, previous_credit & due_months columns exist if table was created previously
+    // Ensure interest_rate, previous_credit, due_months & category_id columns exist if table was created previously
     await db.query(`
       ALTER TABLE public.recurring_commitments 
       ADD COLUMN IF NOT EXISTS interest_rate NUMERIC(5, 2) DEFAULT 7.10,
       ADD COLUMN IF NOT EXISTS previous_credit NUMERIC(14, 2) DEFAULT 0.00,
-      ADD COLUMN IF NOT EXISTS due_months VARCHAR(50) DEFAULT 'all';
+      ADD COLUMN IF NOT EXISTS due_months VARCHAR(50) DEFAULT 'all',
+      ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES public.categories(id) ON DELETE SET NULL;
     `);
     tableInitialized = true;
   } catch (e) {
@@ -151,9 +153,11 @@ exports.getCommitments = async (req, res) => {
   try {
     const result = await db.query(
       `SELECT rc.*,
-              a.account_name, a.balance as account_balance, a.currency
+              a.account_name, a.balance as account_balance, a.currency,
+              cat.name as category_name, cat.color_hex as category_color
        FROM public.recurring_commitments rc
        LEFT JOIN public.accounts a ON rc.account_id = a.id
+       LEFT JOIN public.categories cat ON rc.category_id = cat.id
        WHERE rc.user_id = $1
        ORDER BY rc.status ASC, rc.due_day ASC, rc.id DESC`,
       [userId]
@@ -296,6 +300,7 @@ exports.createCommitment = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const {
     account_id,
+    category_id,
     title,
     type = 'rd',
     amount,
@@ -336,6 +341,7 @@ exports.createCommitment = async (req, res) => {
     const defaultRate = type === 'sip' ? 12.0 : (type === 'rd' ? 7.1 : 7.0);
     const numRate = interest_rate !== undefined && interest_rate !== '' ? parseFloat(interest_rate) : defaultRate;
     const cleanDueMonths = due_months ? String(due_months).trim() : 'all';
+    const resolvedCategoryId = await resolveCommitmentCategoryId(db, type, category_id, userId);
 
     const encTitle = encrypt(title.trim());
     const encAmount = encryptNumber(numAmount);
@@ -343,15 +349,16 @@ exports.createCommitment = async (req, res) => {
 
     const result = await db.query(
       `INSERT INTO public.recurring_commitments (
-         user_id, account_id, title, type, amount, frequency,
+         user_id, account_id, category_id, title, type, amount, frequency,
          due_day, due_months, total_installments, installments_paid, previous_credit, interest_rate, start_date,
          policy_or_loan_number, notes, status
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13, CURRENT_DATE), $14, $15, 'active')
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, COALESCE($14, CURRENT_DATE), $15, $16, 'active')
        RETURNING *`,
       [
         userId,
         account_id,
+        resolvedCategoryId,
         encTitle,
         type,
         encAmount,
@@ -397,10 +404,11 @@ exports.createCommitment = async (req, res) => {
   }
 };
 
-// 1-Click Pay Installment: Debits linked bank account and logs expense transaction
+// 1-Click Pay Installment: Debits linked bank account and logs categorized expense transaction
 exports.payInstallment = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.body.user_id;
   const { id } = req.params;
+  const { category_id, account_id } = req.body || {};
 
   if (!userId || !id) {
     return res.status(400).json({ success: false, error: 'User ID and Commitment ID are required' });
@@ -424,6 +432,13 @@ exports.payInstallment = async (req, res) => {
     }
 
     const c = cRes.rows[0];
+    const targetAccountId = account_id ? parseInt(account_id, 10) : c.account_id;
+    const resolvedCategoryId = await resolveCommitmentCategoryId(
+      client,
+      c.type,
+      category_id || c.category_id,
+      userId
+    );
     const amount = decryptNumber(c.amount, 0);
     const title = decrypt(c.title);
     const policyNumber = decrypt(c.policy_or_loan_number);
@@ -431,9 +446,9 @@ exports.payInstallment = async (req, res) => {
     const isCompleted = c.total_installments > 0 && nextPaidCount >= c.total_installments;
 
     // 1. Debit linked bank account atomically
-    await adjustAccountBalance(client, c.account_id, -amount, userId);
+    await adjustAccountBalance(client, targetAccountId, -amount, userId);
 
-    // 2. Record expense transaction
+    // 2. Record categorized expense transaction
     const typeLabel =
       c.type === 'rd'
         ? 'Recurring Deposit (RD)'
@@ -453,30 +468,33 @@ exports.payInstallment = async (req, res) => {
     const encAmount = encryptNumber(amount);
     const encTransTitle = encrypt(transTitle);
     const encTransNotes = encrypt(transNotes);
+    const encTags = encrypt(`${c.type.toUpperCase()}, Recurring, Installment`);
 
     await client.query(
-      `INSERT INTO public.transactions (user_id, account_id, type, amount, transaction_date, title, notes, tags)
-       VALUES ($1, $2, 'expense', $3, CURRENT_DATE, $4, $5, $6)`,
+      `INSERT INTO public.transactions (user_id, account_id, category_id, type, amount, transaction_date, title, notes, tags)
+       VALUES ($1, $2, $3, 'expense', $4, CURRENT_DATE, $5, $6, $7)`,
       [
         userId,
-        c.account_id,
+        targetAccountId,
+        resolvedCategoryId,
         encAmount,
         encTransTitle,
         encTransNotes,
-        `${c.type.toUpperCase()}, Recurring, Installment`,
+        encTags,
       ]
     );
 
-    // 3. Update commitment progress & last_paid_date
+    // 3. Update commitment progress, last_paid_date & persist selected category
     const updRes = await client.query(
       `UPDATE public.recurring_commitments
        SET installments_paid = $1,
            last_paid_date = CURRENT_DATE,
            status = $2,
+           category_id = COALESCE($3, category_id),
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $3 AND user_id = $4
+       WHERE id = $4 AND user_id = $5
        RETURNING *`,
-      [nextPaidCount, isCompleted ? 'completed' : 'active', id, userId]
+      [nextPaidCount, isCompleted ? 'completed' : 'active', resolvedCategoryId, id, userId]
     );
 
     await client.query('COMMIT');

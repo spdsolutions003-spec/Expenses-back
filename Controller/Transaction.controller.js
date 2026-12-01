@@ -1,6 +1,7 @@
 const db = require('../db');
 const { encrypt, decrypt, encryptNumber, decryptNumber, decryptRow, decryptRows } = require('../utils/crypto');
 const { reconcileAccountBalances } = require('../utils/accountHelper');
+const { ensureDefaultCategories } = require('../utils/categoryHelper');
 
 // Safely adjust encrypted account balance atomically
 async function adjustAccountBalance(client, accountId, deltaAmount, userId) {
@@ -24,6 +25,7 @@ exports.getCategories = async (req, res) => {
   const userId = req.headers['x-user-id'] || req.query.user_id;
 
   try {
+    await ensureDefaultCategories(db);
     const result = await db.query(
       `SELECT id, name, type, icon, color_hex
        FROM public.categories

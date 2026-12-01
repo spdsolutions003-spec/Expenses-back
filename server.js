@@ -23,6 +23,7 @@ app.use('/api/split', require('./Router/Split.router'));
 app.use('/api/commitments', require('./Router/Commitment.router'));
 app.use('/api/notifications', require('./Router/Notification.router'));
 app.use('/api/analytics', require('./Router/Analytics.router'));
+app.use('/api/target', require('./Router/Target.router'));
 
 // Global error handler
 app.use((err, req, res, next) => {
