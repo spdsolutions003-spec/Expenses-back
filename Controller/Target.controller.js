@@ -14,6 +14,8 @@ async function ensureTargetTable() {
         carry_forward_enabled BOOLEAN NOT NULL DEFAULT TRUE,
         start_date DATE NOT NULL DEFAULT CURRENT_DATE,
         end_date DATE,
+        next_salary_date DATE,
+        expected_salary NUMERIC(14, 2) DEFAULT 0,
         category_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -22,6 +24,8 @@ async function ensureTargetTable() {
     await db.query(`
       ALTER TABLE public.daily_spend_targets
       ADD COLUMN IF NOT EXISTS end_date DATE,
+      ADD COLUMN IF NOT EXISTS next_salary_date DATE,
+      ADD COLUMN IF NOT EXISTS expected_salary NUMERIC(14, 2) DEFAULT 0,
       ADD COLUMN IF NOT EXISTS category_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
     `);
     targetTableEnsured = true;
@@ -62,6 +66,132 @@ function round2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
 }
 
+function getDefaultNextSalaryDate(todayStr) {
+  const [y, m] = todayStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m, 1)); // 1st of next month
+  return dt.toISOString().slice(0, 10);
+}
+
+async function fetchSalaryContext(userId, todayStr) {
+  const [y, m] = todayStr.split('-').map(Number);
+  const [accRes, commRes, incRes] = await Promise.all([
+    db.query(`SELECT account_type, balance FROM public.accounts WHERE user_id = $1`, [userId]),
+    db.query(
+      `SELECT amount, due_months, last_paid_date, status
+       FROM public.recurring_commitments
+       WHERE user_id = $1 AND status = 'active'`,
+      [userId]
+    ),
+    db.query(
+      `SELECT t.amount, t.title, c.name AS category_name
+       FROM public.transactions t
+       LEFT JOIN public.categories c ON t.category_id = c.id
+       WHERE t.user_id = $1
+         AND t.type = 'income'
+         AND EXTRACT(MONTH FROM t.transaction_date) = $2
+         AND EXTRACT(YEAR FROM t.transaction_date) = $3`,
+      [userId, m, y]
+    ),
+  ]);
+
+  let totalBankBalance = 0;
+  let mainBankBalance = 0;
+  for (const a of accRes.rows) {
+    const b = decryptNumber(a.balance, 0);
+    totalBankBalance += b;
+    if (a.account_type === 'main') mainBankBalance += b;
+  }
+
+  let pendingCommitmentsDue = 0;
+  let totalMonthlyCommitments = 0;
+  for (const c of commRes.rows) {
+    const amt = decryptNumber(c.amount, 0);
+    const dueMonths = (c.due_months || 'all').trim();
+    const isScheduledThisMonth =
+      dueMonths === 'all' ||
+      dueMonths
+        .split(',')
+        .map((x) => parseInt(x.trim(), 10))
+        .includes(m);
+    if (!isScheduledThisMonth) continue;
+
+    totalMonthlyCommitments += amt;
+    let isPaidThisMonth = false;
+    if (c.last_paid_date) {
+      const lp = new Date(c.last_paid_date);
+      isPaidThisMonth = lp.getMonth() + 1 === m && lp.getFullYear() === y;
+    }
+    if (!isPaidThisMonth) {
+      pendingCommitmentsDue += amt;
+    }
+  }
+
+  let detectedMonthlyIncome = 0;
+  for (const r of incRes.rows) {
+    detectedMonthlyIncome += decryptNumber(r.amount, 0);
+  }
+
+  return {
+    totalBankBalance: round2(totalBankBalance),
+    mainBankBalance: round2(mainBankBalance),
+    pendingCommitmentsDue: round2(pendingCommitmentsDue),
+    totalMonthlyCommitments: round2(totalMonthlyCommitments),
+    detectedMonthlyIncome: round2(detectedMonthlyIncome),
+  };
+}
+
+function buildSalaryProjection({
+  todayStr,
+  nextSalaryDate,
+  expectedSalary,
+  dailyAmount,
+  remainingToday,
+  totalSavedUnderTargetSoFar,
+  salaryCtx,
+}) {
+  const effectiveSalaryDate =
+    nextSalaryDate && nextSalaryDate >= todayStr ? nextSalaryDate : getDefaultNextSalaryDate(todayStr);
+
+  // Days from today through the day before nextSalaryDate (if same day, 0 spending days left)
+  const daysInclusiveToSalary = diffDaysInclusive(todayStr, effectiveSalaryDate);
+  const daysUntilSalary = effectiveSalaryDate === todayStr ? 0 : Math.max(0, daysInclusiveToSalary - 1);
+
+  const todayLeft = Math.max(0, round2(remainingToday));
+  const futureTargetSpend = Math.max(0, daysUntilSalary - 1) * round2(dailyAmount);
+  const remainingTargetSpendTillSalary =
+    daysUntilSalary === 0 ? 0 : round2(todayLeft + futureTargetSpend);
+
+  const projectedCashLeftTillSalary = round2(
+    salaryCtx.totalBankBalance - salaryCtx.pendingCommitmentsDue - remainingTargetSpendTillSalary
+  );
+  const projectedMainLeftTillSalary = round2(
+    salaryCtx.mainBankBalance - salaryCtx.pendingCommitmentsDue - remainingTargetSpendTillSalary
+  );
+
+  const monthlySalaryEstimate =
+    expectedSalary > 0 ? round2(expectedSalary) : salaryCtx.detectedMonthlyIncome;
+  const projectedMonthlyTargetSavings =
+    monthlySalaryEstimate > 0
+      ? round2(monthlySalaryEstimate - round2(dailyAmount) * 30 - salaryCtx.totalMonthlyCommitments)
+      : 0;
+
+  return {
+    nextSalaryDate: effectiveSalaryDate,
+    daysUntilSalary,
+    totalBankBalance: salaryCtx.totalBankBalance,
+    mainBankBalance: salaryCtx.mainBankBalance,
+    pendingCommitmentsDue: salaryCtx.pendingCommitmentsDue,
+    totalMonthlyCommitments: salaryCtx.totalMonthlyCommitments,
+    remainingTargetSpendTillSalary,
+    projectedCashLeftTillSalary,
+    projectedMainLeftTillSalary,
+    totalSavedUnderTargetSoFar: round2(totalSavedUnderTargetSoFar),
+    monthlySalaryEstimate,
+    expectedSalaryInput: round2(expectedSalary),
+    projectedMonthlyTargetSavings,
+  };
+}
+
 async function computeTargetState(userId, clientTodayStr) {
   await ensureTargetTable();
 
@@ -69,16 +199,21 @@ async function computeTargetState(userId, clientTodayStr) {
     ? clientTodayStr
     : toDateStr(new Date());
 
-  const targetRes = await db.query(
-    `SELECT user_id, daily_amount, carry_forward_enabled,
-            TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
-            TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
-            category_ids,
-            is_active
-     FROM public.daily_spend_targets
-     WHERE user_id = $1`,
-    [userId]
-  );
+  const [targetRes, salaryCtx] = await Promise.all([
+    db.query(
+      `SELECT user_id, daily_amount, carry_forward_enabled,
+              TO_CHAR(start_date, 'YYYY-MM-DD') AS start_date,
+              TO_CHAR(end_date, 'YYYY-MM-DD') AS end_date,
+              TO_CHAR(next_salary_date, 'YYYY-MM-DD') AS next_salary_date,
+              expected_salary,
+              category_ids,
+              is_active
+       FROM public.daily_spend_targets
+       WHERE user_id = $1`,
+      [userId]
+    ),
+    fetchSalaryContext(userId, todayStr),
+  ]);
 
   if (targetRes.rows.length === 0) {
     return {
@@ -88,6 +223,8 @@ async function computeTargetState(userId, clientTodayStr) {
       carryForwardEnabled: true,
       startDate: todayStr,
       endDate: null,
+      nextSalaryDate: getDefaultNextSalaryDate(todayStr),
+      expectedSalary: 0,
       categoryIds: [],
       selectedCategories: [],
       today: todayStr,
@@ -111,6 +248,15 @@ async function computeTargetState(userId, clientTodayStr) {
       yesterdayDoubleExceeded: false,
       yesterdayOverAmount: 0,
       totalSpentInPeriod: 0,
+      salaryProjection: buildSalaryProjection({
+        todayStr,
+        nextSalaryDate: null,
+        expectedSalary: 0,
+        dailyAmount: 0,
+        remainingToday: 0,
+        totalSavedUnderTargetSoFar: 0,
+        salaryCtx,
+      }),
       statusMessage: 'Set a daily spend target to track daily limits and carry-forward.',
       history: [],
     };
@@ -121,6 +267,8 @@ async function computeTargetState(userId, clientTodayStr) {
   const carryForwardEnabled = cfg.carry_forward_enabled !== false;
   const isActive = Boolean(cfg.is_active) && dailyAmount > 0;
   const endDate = cfg.end_date || null;
+  const nextSalaryDate = cfg.next_salary_date || getDefaultNextSalaryDate(todayStr);
+  const expectedSalary = round2(parseFloat(cfg.expected_salary) || 0);
   const categoryIds = Array.isArray(cfg.category_ids)
     ? cfg.category_ids.map((id) => parseInt(id, 10)).filter((id) => !isNaN(id) && id > 0)
     : [];
@@ -273,6 +421,20 @@ async function computeTargetState(userId, clientTodayStr) {
       : `On track! ₹${remainingToday.toLocaleString('en-IN')} left to spend today.`;
   }
 
+  const totalSavedUnderTargetSoFar = round2(
+    history.reduce((sum, h) => sum + (h.baseTarget - h.spent), 0)
+  );
+
+  const salaryProjection = buildSalaryProjection({
+    todayStr,
+    nextSalaryDate,
+    expectedSalary,
+    dailyAmount: isActive ? dailyAmount : 0,
+    remainingToday,
+    totalSavedUnderTargetSoFar,
+    salaryCtx,
+  });
+
   return {
     isConfigured: true,
     isActive,
@@ -280,6 +442,8 @@ async function computeTargetState(userId, clientTodayStr) {
     carryForwardEnabled,
     startDate: cfg.start_date || startDate,
     endDate,
+    nextSalaryDate: salaryProjection.nextSalaryDate,
+    expectedSalary,
     categoryIds,
     selectedCategories,
     today: todayStr,
@@ -303,8 +467,9 @@ async function computeTargetState(userId, clientTodayStr) {
     yesterdayDoubleExceeded,
     yesterdayOverAmount,
     totalSpentInPeriod,
+    salaryProjection,
     statusMessage,
-    history: history.slice(-14).reverse(),
+    history: history.slice(-30).reverse(),
   };
 }
 
@@ -334,6 +499,8 @@ exports.upsertDailyTarget = async (req, res) => {
     carry_forward_enabled = true,
     start_date,
     end_date,
+    next_salary_date,
+    expected_salary,
     category_ids = [],
     is_active = true,
     today,
@@ -347,6 +514,7 @@ exports.upsertDailyTarget = async (req, res) => {
 
   try {
     const numAmount = Math.max(0, round2(parseFloat(daily_amount) || 0));
+    const numExpectedSalary = Math.max(0, round2(parseFloat(expected_salary) || 0));
     const effectiveStartDate = /^\d{4}-\d{2}-\d{2}$/.test(start_date || '')
       ? start_date
       : (/^\d{4}-\d{2}-\d{2}$/.test(today || '') ? today : toDateStr(new Date()));
@@ -356,19 +524,25 @@ exports.upsertDailyTarget = async (req, res) => {
       effectiveEndDate = effectiveStartDate;
     }
 
+    const effectiveNextSalaryDate = /^\d{4}-\d{2}-\d{2}$/.test(next_salary_date || '')
+      ? next_salary_date
+      : null;
+
     const cleanCategoryIds = Array.isArray(category_ids)
       ? Array.from(new Set(category_ids.map((c) => parseInt(c, 10)).filter((c) => !isNaN(c) && c > 0)))
       : [];
 
     await db.query(
-      `INSERT INTO public.daily_spend_targets (user_id, daily_amount, carry_forward_enabled, start_date, end_date, category_ids, is_active, updated_at)
-       VALUES ($1, $2, $3, $4::date, $5::date, $6::jsonb, $7, CURRENT_TIMESTAMP)
+      `INSERT INTO public.daily_spend_targets (user_id, daily_amount, carry_forward_enabled, start_date, end_date, next_salary_date, expected_salary, category_ids, is_active, updated_at)
+       VALUES ($1, $2, $3, $4::date, $5::date, $6::date, $7, $8::jsonb, $9, CURRENT_TIMESTAMP)
        ON CONFLICT (user_id)
        DO UPDATE SET
          daily_amount = EXCLUDED.daily_amount,
          carry_forward_enabled = EXCLUDED.carry_forward_enabled,
          start_date = EXCLUDED.start_date,
          end_date = EXCLUDED.end_date,
+         next_salary_date = EXCLUDED.next_salary_date,
+         expected_salary = EXCLUDED.expected_salary,
          category_ids = EXCLUDED.category_ids,
          is_active = EXCLUDED.is_active,
          updated_at = CURRENT_TIMESTAMP`,
@@ -378,6 +552,8 @@ exports.upsertDailyTarget = async (req, res) => {
         Boolean(carry_forward_enabled),
         effectiveStartDate,
         effectiveEndDate,
+        effectiveNextSalaryDate,
+        numExpectedSalary,
         JSON.stringify(cleanCategoryIds),
         Boolean(is_active),
       ]
